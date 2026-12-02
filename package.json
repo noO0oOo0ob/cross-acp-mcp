@@ -1,0 +1,69 @@
+{
+  "name": "cross-acp",
+  "version": "0.1.0",
+  "description": "Cross-host multi-CLI swarm orchestration daemon and MCP server over Agent Client Protocol (ACP)",
+  "type": "module",
+  "license": "MIT",
+  "author": "noO0oOo0ob",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/noO0oOo0ob/cross-acp-mcp.git"
+  },
+  "homepage": "https://github.com/noO0oOo0ob/cross-acp-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/noO0oOo0ob/cross-acp-mcp/issues"
+  },
+  "keywords": [
+    "acp",
+    "agent-client-protocol",
+    "mcp",
+    "mcp-server",
+    "swarm",
+    "codex",
+    "claude-code",
+    "devin",
+    "antigravity",
+    "ai-agents",
+    "git-worktree"
+  ],
+  "bin": {
+    "cross-acp": "./dist/cli/bin.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "skills",
+    "README.md",
+    "DESIGN.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node -e \"require('node:fs').chmodSync('dist/cli/bin.js', 0o755)\"",
+    "prepare": "npm run build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "prepublishOnly": "pnpm build && pnpm test",
+    "pack:pkg": "pnpm build && npm pack",
+    "dev:daemon": "tsx src/cli/bin.ts daemon run"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.3"
+  }
+}
