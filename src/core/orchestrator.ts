@@ -14,18 +14,26 @@ import {
 } from "../drivers/types.js";
 import type {
   DaemonConfig,
+  ForkStrategy,
   PendingRequestRecord,
   PermissionDecision,
   PermissionPreset,
   ProviderCheckResult,
+  SessionSourceKind,
   SpawnBatchInput,
   SpawnTaskResult,
   WorkerRecord,
   WorkerStatus,
   WorkspaceMode,
 } from "../types.js";
+import {
+  buildForkHandoff,
+  listSessionQueries,
+  readSessionTurn,
+} from "./context-handoff.js";
 import { extractPermissionContext, PolicyGate } from "./policy-gate.js";
 import { Store, type ListWorkersFilter } from "./store.js";
+import { TranscriptReader } from "./transcript-reader.js";
 import { WorktreeManager } from "./worktree.js";
 
 const HEADLESS_WORKER_PREAMBLE = [
@@ -101,6 +109,16 @@ export interface StopWorkersInput {
   deleteBranch?: boolean;
 }
 
+export interface SessionForkToolInput {
+  action?: "fork" | "list_queries" | "list_sessions" | "read_turn";
+  conversationId?: string;
+  sourceHarness?: "auto" | SessionSourceKind;
+  queryIndex?: number;
+  repoPath?: string;
+  limit?: number;
+  maxTokens?: number;
+}
+
 export interface OrchestratorOptions {
   paths: AppPaths;
   config: DaemonConfig;
@@ -109,6 +127,9 @@ export interface OrchestratorOptions {
   policyGate?: PolicyGate;
   driverFactory?: DriverFactory;
   skipBinaryPrecheck?: boolean;
+  userHomeDir?: string;
+  env?: NodeJS.ProcessEnv;
+  handoffDir?: string;
 }
 
 export class Orchestrator {
@@ -117,9 +138,11 @@ export class Orchestrator {
   readonly store: Store;
   readonly worktreeManager: WorktreeManager;
   readonly policyGate: PolicyGate;
+  readonly transcriptReader: TranscriptReader;
 
   private readonly driverFactory: DriverFactory;
   private readonly skipBinaryPrecheck: boolean;
+  private readonly handoffDir?: string;
   private readonly drivers = new Map<string, AgentDriver>();
   private readonly pendingPermissions = new Map<string, PendingPermissionDeferred>();
   private readonly waiters = new Set<WaiterEntry>();
@@ -132,10 +155,75 @@ export class Orchestrator {
     this.worktreeManager =
       options.worktreeManager ?? new WorktreeManager(options.paths);
     this.policyGate = options.policyGate ?? new PolicyGate(options.paths);
+    this.transcriptReader = new TranscriptReader({
+      store: this.store,
+      homeDir: options.userHomeDir,
+      env: options.env,
+    });
     this.driverFactory = options.driverFactory ?? createDefaultDriver;
     this.skipBinaryPrecheck = options.skipBinaryPrecheck ?? false;
+    this.handoffDir = options.handoffDir;
 
     this.store.markOrphanedWorkersOnStartup();
+  }
+
+  handleSessionFork(input: SessionForkToolInput): Record<string, unknown> {
+    const action = input.action ?? (input.conversationId ? "fork" : "list_sessions");
+    const sourceHarness = input.sourceHarness ?? "auto";
+
+    if (action === "list_sessions") {
+      const sessions = this.transcriptReader.listRecentSessions({
+        sourceHarness,
+        repoPath: input.repoPath,
+        limit: input.limit ?? 10,
+      });
+      return {
+        action: "list_sessions",
+        count: sessions.length,
+        sessions,
+      };
+    }
+
+    if (!input.conversationId || !input.conversationId.trim()) {
+      throw new Error(
+        `conversation_id is required for action="${action}". Omit conversation_id or use action="list_sessions" to list recent conversations.`
+      );
+    }
+
+    const session = this.transcriptReader.readSession(
+      input.conversationId,
+      sourceHarness
+    );
+
+    if (action === "list_queries") {
+      return {
+        action: "list_queries",
+        ...listSessionQueries(session),
+      };
+    }
+
+    if (action === "read_turn") {
+      if (input.queryIndex === undefined) {
+        throw new Error(`query_index is required for action="read_turn".`);
+      }
+      return {
+        action: "read_turn",
+        ...readSessionTurn(session, input.queryIndex),
+      };
+    }
+
+    const handoff = buildForkHandoff(session, {
+      queryIndex: input.queryIndex,
+      maxTokens: input.maxTokens,
+      handoffDir: this.handoffDir,
+    });
+
+    // Exclude duplicate full_handoff_markdown from JSON payload so inline MCP stays <= 8 KB
+    const { full_handoff_markdown: _full, ...publicPayload } = handoff;
+    return {
+      action: "fork",
+      ...publicPayload,
+    };
   }
 
   doctor(): ProviderCheckResult[] {
@@ -171,6 +259,50 @@ export class Orchestrator {
           status: "error",
           error: `Provider "${task.provider}" ACP executable ("${check.command}") is not installed or not in PATH.`,
           install_hint: check.installHint,
+        };
+      }
+    }
+
+    // Pre-validate and prepare fork context (fail-fast before creating git worktree)
+    let preparedFork:
+      | {
+          forkedFromLabel: string;
+          nativeForkSessionId?: string;
+          fullHandoffMarkdown: string;
+        }
+      | undefined;
+    if (task.fork_from) {
+      try {
+        const sourceSession = this.transcriptReader.readSession(
+          task.fork_from.conversation_id,
+          task.fork_from.source_harness ?? "auto"
+        );
+        const handoff = buildForkHandoff(sourceSession, {
+          queryIndex: task.fork_from.query_index,
+          maxTokens: task.fork_from.max_tokens,
+          handoffDir: this.handoffDir,
+        });
+        const isHeadFork =
+          handoff.resolved_query_index === sourceSession.turns.length;
+        const canTryNativeFork =
+          sourceSession.source === "cross-acp" &&
+          sourceSession.provider === task.provider &&
+          Boolean(sourceSession.nativeSessionId) &&
+          isHeadFork;
+
+        preparedFork = {
+          forkedFromLabel: `${sourceSession.source}:${sourceSession.conversationId}#q${handoff.resolved_query_index}`,
+          nativeForkSessionId: canTryNativeFork
+            ? sourceSession.nativeSessionId
+            : undefined,
+          fullHandoffMarkdown: handoff.full_handoff_markdown,
+        };
+      } catch (err) {
+        return {
+          provider: task.provider,
+          role: task.role,
+          status: "error",
+          error: `Failed to prepare fork context: ${err instanceof Error ? err.message : String(err)}`,
         };
       }
     }
@@ -219,6 +351,7 @@ export class Orchestrator {
       baseRef,
       permission,
       status: "starting",
+      forkedFrom: preparedFork?.forkedFromLabel,
       createdAt: now,
       updatedAt: now,
       lastActivityAt: now,
@@ -229,15 +362,30 @@ export class Orchestrator {
     this.drivers.set(agentId, driver);
 
     try {
-      const { sessionId } = await this.startDriver(driver, record);
+      const { sessionId, forkedNatively } = await this.startDriver(
+        driver,
+        record,
+        undefined,
+        preparedFork?.nativeForkSessionId
+      );
+      const forkStrategy: ForkStrategy | undefined = preparedFork
+        ? forkedNatively
+          ? "native_fork"
+          : "portable_context"
+        : undefined;
+
       this.store.updateWorker(agentId, {
         status: "running",
         providerSessionId: sessionId,
+        forkStrategy,
       });
       this.notifyWaiters(agentId);
 
       // Run initial turn asynchronously so swarm_spawn returns immediately
-      const fullPrompt = `${HEADLESS_WORKER_PREAMBLE}${task.prompt}`;
+      const fullPrompt =
+        preparedFork && !forkedNatively
+          ? `${HEADLESS_WORKER_PREAMBLE}${preparedFork.fullHandoffMarkdown}\n\n---\n## Branch Task Instructions\n${task.prompt}`
+          : `${HEADLESS_WORKER_PREAMBLE}${task.prompt}`;
       this.runTurnAsync(agentId, driver, fullPrompt);
 
       return {
@@ -247,6 +395,12 @@ export class Orchestrator {
         status: "running",
         worktree_path: worktreePath,
         branch,
+        ...(preparedFork
+          ? {
+              forked_from: preparedFork.forkedFromLabel,
+              fork_strategy: forkStrategy,
+            }
+          : {}),
       };
     } catch (err) {
       this.drivers.delete(agentId);
@@ -281,8 +435,9 @@ export class Orchestrator {
   private async startDriver(
     driver: AgentDriver,
     worker: WorkerRecord,
-    resumeSessionId?: string
-  ): Promise<{ sessionId: string }> {
+    resumeSessionId?: string,
+    forkSessionId?: string
+  ): Promise<{ sessionId: string; forkedNatively?: boolean }> {
     return driver.start(
       {
         agentId: worker.agentId,
@@ -292,6 +447,7 @@ export class Orchestrator {
         permission: worker.permission,
         model: worker.model,
         resumeSessionId,
+        forkSessionId,
         daemonConfig: this.config,
       },
       {
@@ -779,6 +935,8 @@ export class Orchestrator {
     permission: PermissionPreset;
     workspace_mode: WorkspaceMode;
     branch?: string;
+    forked_from?: string;
+    fork_strategy?: ForkStrategy;
     elapsed_sec: number;
     pending_requests_count: number;
     last_activity: string;
@@ -798,6 +956,8 @@ export class Orchestrator {
       permission: w.permission,
       workspace_mode: w.workspaceMode,
       branch: w.branch,
+      forked_from: w.forkedFrom,
+      fork_strategy: w.forkStrategy,
       elapsed_sec: Math.max(
         0,
         Math.floor((nowMs - Date.parse(w.createdAt)) / 1000)
@@ -829,6 +989,8 @@ export class Orchestrator {
         branch: worker.branch,
         base_ref: worker.baseRef,
         provider_session_id: worker.providerSessionId,
+        forked_from: worker.forkedFrom,
+        fork_strategy: worker.forkStrategy,
         last_message: worker.lastMessage,
         last_error: worker.lastError,
         pending_requests: this.store.listPendingRequests(worker.agentId, true),

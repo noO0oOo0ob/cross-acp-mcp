@@ -39,9 +39,7 @@ export function createAgyDriver(): AgentDriver {
       if (options.permission === "read-only" || options.permission === "workspace-auto") {
         args.push("--sandbox");
       }
-      if (options.model) {
-        args.push("--model", options.model);
-      }
+      // Note: `agy acp` does not accept a `--model` CLI flag; model selection is negotiated over ACP `session/set_model`.
     }
 
     return {

@@ -377,6 +377,39 @@ export class DaemonServer {
       return;
     }
 
+    if (method === "POST" && pathname === "/api/sessions/fork") {
+      const body = ((await readJsonBody(req)) ?? {}) as Record<string, unknown>;
+      const result = this.orchestrator.handleSessionFork({
+        action: body.action as
+          | "fork"
+          | "list_queries"
+          | "list_sessions"
+          | "read_turn"
+          | undefined,
+        conversationId:
+          typeof body.conversation_id === "string"
+            ? body.conversation_id
+            : undefined,
+        sourceHarness: body.source_harness as
+          | "auto"
+          | "agy"
+          | "claude"
+          | "codex"
+          | "pi"
+          | "cross-acp"
+          | undefined,
+        queryIndex:
+          typeof body.query_index === "number" ? body.query_index : undefined,
+        repoPath:
+          typeof body.repo_path === "string" ? body.repo_path : undefined,
+        limit: typeof body.limit === "number" ? body.limit : undefined,
+        maxTokens:
+          typeof body.max_tokens === "number" ? body.max_tokens : undefined,
+      });
+      sendJson(res, 200, result);
+      return;
+    }
+
     if (method === "POST" && pathname === "/api/shutdown") {
       sendJson(res, 200, { status: "shutting_down" });
       setTimeout(() => {

@@ -1,6 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
+import {
+  buildForkHandoff,
+  listSessionQueries,
+} from "../core/context-handoff.js";
 import { Orchestrator } from "../core/orchestrator.js";
+import { Store } from "../core/store.js";
+import { TranscriptReader } from "../core/transcript-reader.js";
 import {
   getAppPaths,
   loadDaemonConfig,
@@ -17,8 +23,17 @@ import {
 } from "../daemon/launchd.js";
 import { DaemonServer } from "../daemon/server.js";
 import { checkAllProviders } from "../drivers/index.js";
-import type { NormalizedEvent } from "../types.js";
+import type {
+  NormalizedEvent,
+  ProviderName,
+  SessionSourceKind,
+} from "../types.js";
 import { getPackageVersion } from "../version.js";
+import {
+  initHarnesses,
+  parseInitTargets,
+  type InitTransportMode,
+} from "./init.js";
 import {
   ensureDaemonRunning,
   isDaemonHealthy,
@@ -28,6 +43,16 @@ import {
 function printUsage(): void {
   const version = getPackageVersion();
   console.log(`cross-acp v${version} — Cross-host multi-CLI ACP swarm daemon & MCP server
+
+Environment Setup & Session Fork:
+  cross-acp init [agy|claude|codex|pi|all] [--transport stdio|http]
+                                        Install/update MCP + /fork + skills idempotently
+  cross-acp fork                        List recent sessions across agy, claude, codex, pi
+  cross-acp fork <id> ?                 List numbered queries (#1..#N / -N..-1) in a session
+  cross-acp fork <id> [query_idx] [--print]
+                                        Build budgeted Context Handoff (e.g. -1, -2, 3)
+  cross-acp fork <id> [query_idx] --prompt "<task>" [--provider agy|codex|claude|devin|pi]
+                                        Spawn an isolated worker forked from <id>
 
 Service Lifecycle:
   cross-acp start                       Start the background daemon
@@ -39,7 +64,7 @@ Service Lifecycle:
   cross-acp logs [agent_id] [-f]        View daemon logs, or tail a specific worker's event log
 
 Swarm Inspection & Control:
-  cross-acp doctor                      Check local ACP providers (agy, devin, codex, claude)
+  cross-acp doctor                      Check local ACP providers (agy, devin, codex, claude, pi)
   cross-acp ls [--all] [--repo <dir>] [--group <id>]
   cross-acp diff <agent_id> [--patch]
   cross-acp reply <agent_id> (--allow | --allow-always | --deny [--reason <r>] [--request <id>] | --message <msg>)
@@ -537,6 +562,233 @@ async function handleReply(args: string[]): Promise<void> {
   console.log(JSON.stringify(result, null, 2));
 }
 
+async function handleInitCommand(
+  args: string[],
+  cliEntryPath: string
+): Promise<void> {
+  const transportFlag = getFlagValue(args, "--transport") ?? "stdio";
+  if (transportFlag !== "stdio" && transportFlag !== "http") {
+    throw new Error(`Invalid --transport "${transportFlag}". Expected "stdio" or "http".`);
+  }
+  const transport: InitTransportMode = transportFlag;
+  const noStart = hasFlag(args, "--no-start");
+
+  // Strip flag values before parsing positional targets
+  const filteredArgs: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const cur = args[i]!;
+    if (cur === "--transport") {
+      i += 1;
+      continue;
+    }
+    filteredArgs.push(cur);
+  }
+
+  const targets = parseInitTargets(filteredArgs);
+  const paths = getAppPaths();
+
+  const results = initHarnesses({
+    targets,
+    transport,
+    appPaths: paths,
+    nodePath: process.execPath,
+    cliEntryPath,
+  });
+
+  console.log(`cross-acp v${getPackageVersion()} — initialized ${results.length} harness(es):`);
+  for (const r of results) {
+    console.log(`\n  [${r.harness}] (transport: ${r.transport})`);
+    for (const f of r.writtenFiles) {
+      console.log(`    ✓ ${f}`);
+    }
+    for (const n of r.notes) {
+      console.log(`    • ${n}`);
+    }
+  }
+
+  if (!noStart) {
+    try {
+      const { baseUrl } = await ensureDaemonRunning(paths, cliEntryPath);
+      console.log(`\nDaemon ready at ${baseUrl} — /fork is ready to use!`);
+    } catch (err) {
+      console.log(
+        `\nNote: daemon was not started automatically (${err instanceof Error ? err.message : String(err)}). It will start on demand via mcp-stdio or \`cross-acp start\`.`
+      );
+    }
+  }
+}
+
+function isSignedNonZeroInt(token: string): boolean {
+  return /^[+-]?[1-9]\d*$/.test(token);
+}
+
+async function handleForkCommand(
+  args: string[],
+  cliEntryPath: string
+): Promise<void> {
+  const flagsWithValues = new Set([
+    "--harness",
+    "--source",
+    "--repo",
+    "--provider",
+    "--prompt",
+    "-p",
+    "--role",
+    "--limit",
+    "--max-tokens",
+  ]);
+  const positionals: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i]!;
+    if (flagsWithValues.has(token)) {
+      i += 1;
+      continue;
+    }
+    if (token.startsWith("-") && !isSignedNonZeroInt(token)) {
+      continue;
+    }
+    positionals.push(token);
+  }
+
+  const sourceHarness = (getFlagValue(args, "--harness") ??
+    getFlagValue(args, "--source") ??
+    "auto") as "auto" | SessionSourceKind;
+  const repoPath = getFlagValue(args, "--repo") ?? process.cwd();
+  const limit = Number(getFlagValue(args, "--limit") ?? "12");
+  const maxTokens = getFlagValue(args, "--max-tokens")
+    ? Number(getFlagValue(args, "--max-tokens"))
+    : undefined;
+  const listMode = hasFlag(args, "--list") || positionals.length === 0;
+
+  const paths = getAppPaths();
+  const store = new Store(paths);
+  try {
+    const reader = new TranscriptReader({ store });
+
+    if (listMode) {
+      const sessions = reader.listRecentSessions({
+        sourceHarness,
+        repoPath,
+        limit,
+      });
+      if (sessions.length === 0) {
+        console.log("No local conversations found.");
+        return;
+      }
+      console.log(
+        `${"SOURCE".padEnd(10)} ${"QUERIES".padEnd(8)} ${"UPDATED".padEnd(20)} ${"CONVERSATION_ID".padEnd(38)} TITLE`
+      );
+      for (const s of sessions) {
+        const updatedShort = s.updatedAt.slice(0, 19).replace("T", " ");
+        console.log(
+          `${s.source.padEnd(10)} ${String(s.turnCount).padEnd(8)} ${updatedShort.padEnd(20)} ${s.conversationId.padEnd(38)} ${s.title}`
+        );
+      }
+      return;
+    }
+
+    let rawId = positionals[0]!;
+    let effectiveHarness = sourceHarness;
+    const prefixMatch = /^(agy|claude|codex|pi|cross-acp):(.+)$/i.exec(rawId);
+    if (prefixMatch?.[1] && prefixMatch[2]) {
+      effectiveHarness = prefixMatch[1].toLowerCase() as SessionSourceKind;
+      rawId = prefixMatch[2];
+    }
+
+    const secondToken = positionals[1];
+    const queriesMode =
+      hasFlag(args, "--queries", "-q") || secondToken === "?";
+
+    const session = reader.readSession(rawId, effectiveHarness);
+
+    if (queriesMode) {
+      const info = listSessionQueries(session);
+      console.log(
+        `Session [${info.source_harness}] ${info.conversation_id} — "${info.title}" (${info.total_queries} queries)`
+      );
+      for (const q of info.queries) {
+        console.log(
+          `  #${String(q.query_index).padEnd(3)} (${String(q.negative_index).padStart(3)})  User: ${q.user_preview}`
+        );
+        console.log(
+          `               Reply: ${q.assistant_preview}${q.files_modified.length > 0 ? `  [files: ${q.files_modified.length}]` : ""}`
+        );
+      }
+      return;
+    }
+
+    const queryIndex =
+      secondToken !== undefined && isSignedNonZeroInt(secondToken)
+        ? Number(secondToken)
+        : -1;
+
+    const promptText =
+      getFlagValue(args, "--prompt") ?? getFlagValue(args, "-p");
+
+    if (promptText) {
+      const provider = (getFlagValue(args, "--provider") ?? "agy") as ProviderName;
+      const role =
+        getFlagValue(args, "--role") ??
+        `fork-${session.conversationId.slice(0, 8)}-q${queryIndex}`;
+      const { baseUrl, authToken } = await ensureDaemonRunning(
+        paths,
+        cliEntryPath
+      );
+      const spawnRes = await apiFetch<{ workers: unknown[] }>(
+        baseUrl,
+        authToken,
+        "/api/workers/spawn",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            repo_path: path.resolve(repoPath),
+            tasks: [
+              {
+                provider,
+                role,
+                prompt: promptText,
+                fork_from: {
+                  conversation_id: session.conversationId,
+                  source_harness: session.source,
+                  query_index: queryIndex,
+                  ...(maxTokens ? { max_tokens: maxTokens } : {}),
+                },
+              },
+            ],
+          }),
+        }
+      );
+      console.log(JSON.stringify(spawnRes, null, 2));
+      return;
+    }
+
+    const handoff = buildForkHandoff(session, {
+      queryIndex,
+      maxTokens,
+    });
+    if (hasFlag(args, "--print")) {
+      console.log(handoff.full_handoff_markdown);
+      return;
+    }
+
+    console.log(`Fork handoff prepared:`);
+    console.log(`  Source:         [${handoff.source_harness}] ${handoff.conversation_id}`);
+    console.log(`  Title:          ${handoff.title}`);
+    console.log(
+      `  Query boundary: #${handoff.resolved_query_index} of ${handoff.total_queries} (requested: ${handoff.requested_query_index})`
+    );
+    console.log(
+      `  Selected turns: ${handoff.selected_turn_indices.map((n) => `#${n}`).join(", ")}${handoff.omitted_turn_indices.length > 0 ? ` (condensed: ${handoff.omitted_turn_indices.length})` : ""}`
+    );
+    console.log(`  Handoff file:   ${handoff.handoff_file}`);
+    console.log(
+      `\nTip: run \`/fork ${handoff.conversation_id}${queryIndex !== -1 ? ` ${queryIndex}` : ""}\` in a new session, or add \`--print\` to output markdown.`
+    );
+  } finally {
+    store.close();
+  }
+}
+
 async function handleKillWorkers(args: string[]): Promise<void> {
   const cleanupWorktree = hasFlag(args, "--cleanup");
   const deleteBranch = hasFlag(args, "--delete-branch");
@@ -610,6 +862,12 @@ export async function runCli(cliEntryPath: string): Promise<void> {
 
       case "mcp-stdio":
         await runMcpStdioBridge(cliEntryPath);
+        return;
+      case "init":
+        await handleInitCommand(rest, cliEntryPath);
+        return;
+      case "fork":
+        await handleForkCommand(rest, cliEntryPath);
         return;
       case "doctor":
         await handleDoctor();

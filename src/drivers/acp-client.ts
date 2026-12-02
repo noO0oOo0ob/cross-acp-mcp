@@ -67,7 +67,7 @@ export class AcpClientDriver implements AgentDriver {
   async start(
     options: DriverStartOptions,
     callbacks: DriverCallbacks
-  ): Promise<{ sessionId: string }> {
+  ): Promise<{ sessionId: string; forkedNatively?: boolean }> {
     this.agentId = options.agentId;
     this.callbacks = callbacks;
     this.stopping = false;
@@ -144,10 +144,38 @@ export class AcpClientDriver implements AgentDriver {
       string,
       unknown
     >;
+    const sessionCaps = (agentCaps.sessionCapabilities ??
+      agentCaps.session_capabilities ??
+      {}) as Record<string, unknown>;
+    const supportsNativeFork = Boolean(
+      sessionCaps.fork !== undefined && sessionCaps.fork !== false
+    );
 
-    // 2. Resume existing session if supported, otherwise create new session
+    // 2. Native fork, resume existing session, or create new session
     let sessionId = "";
-    if (options.resumeSessionId && agentCaps.loadSession) {
+    let forkedNatively = false;
+
+    if (options.forkSessionId && supportsNativeFork) {
+      try {
+        const forkRes = (await this.sendRequest(
+          "session/fork",
+          {
+            sessionId: options.forkSessionId,
+            cwd: options.workingDir,
+            mcpServers: [],
+          },
+          30_000
+        )) as Record<string, unknown> | undefined;
+        if (typeof forkRes?.sessionId === "string" && forkRes.sessionId.trim()) {
+          sessionId = forkRes.sessionId.trim();
+          forkedNatively = true;
+        }
+      } catch {
+        // Fallback to new session + portable context handoff if native session/fork fails
+      }
+    }
+
+    if (!sessionId && options.resumeSessionId && agentCaps.loadSession) {
       try {
         const loadRes = (await this.sendRequest(
           "session/load",
@@ -183,15 +211,28 @@ export class AcpClientDriver implements AgentDriver {
           : `acp_${Date.now()}`;
     }
 
+    // Best-effort ACP model selection for providers (such as `agy acp` / `pi-acp`) that select models over RPC
+    if (options.model && (this.provider === "agy" || this.provider === "pi")) {
+      await this.sendRequest(
+        "session/set_model",
+        {
+          sessionId,
+          modelId: options.model,
+        },
+        10_000
+      ).catch(() => undefined);
+    }
+
     this.sessionId = sessionId;
     this.emitEvent("session_started", {
       provider: this.provider,
       providerSessionId: sessionId,
+      forkedNatively,
       command: spec.command,
       args: spec.args,
     });
 
-    return { sessionId };
+    return { sessionId, forkedNatively };
   }
 
   async prompt(

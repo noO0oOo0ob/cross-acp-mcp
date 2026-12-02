@@ -29,6 +29,8 @@ interface WorkerRow {
   permission: string;
   status: string;
   provider_session_id: string | null;
+  forked_from: string | null;
+  fork_strategy: string | null;
   last_message: string | null;
   last_error: string | null;
   created_at: string;
@@ -99,6 +101,8 @@ export class Store {
         permission TEXT NOT NULL,
         status TEXT NOT NULL,
         provider_session_id TEXT,
+        forked_from TEXT,
+        fork_strategy TEXT,
         last_message TEXT,
         last_error TEXT,
         created_at TEXT NOT NULL,
@@ -132,6 +136,18 @@ export class Store {
       CREATE INDEX IF NOT EXISTS idx_pending_agent_status
         ON pending_requests (agent_id, status);
     `);
+
+    // Seamless schema migration for existing state.sqlite files
+    const cols = this.db
+      .prepare("PRAGMA table_info(workers)")
+      .all() as Array<{ name?: string }>;
+    const existingColNames = new Set(cols.map((c) => c.name ?? ""));
+    if (!existingColNames.has("forked_from")) {
+      this.db.exec("ALTER TABLE workers ADD COLUMN forked_from TEXT;");
+    }
+    if (!existingColNames.has("fork_strategy")) {
+      this.db.exec("ALTER TABLE workers ADD COLUMN fork_strategy TEXT;");
+    }
   }
 
   close(): void {
@@ -143,13 +159,13 @@ export class Store {
       INSERT INTO workers (
         agent_id, group_id, repo_path, provider, model, role, prompt,
         workspace_mode, worktree_path, working_dir, branch, base_ref,
-        permission, status, provider_session_id, last_message, last_error,
-        created_at, updated_at, last_activity_at
+        permission, status, provider_session_id, forked_from, fork_strategy,
+        last_message, last_error, created_at, updated_at, last_activity_at
       ) VALUES (
         ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?,
-        ?, ?, ?
+        ?, ?, ?, ?, ?
       )
     `);
     stmt.run(
@@ -168,6 +184,8 @@ export class Store {
       worker.permission,
       worker.status,
       worker.providerSessionId ?? null,
+      worker.forkedFrom ?? null,
+      worker.forkStrategy ?? null,
       worker.lastMessage ?? null,
       worker.lastError ?? null,
       worker.createdAt,
@@ -183,6 +201,8 @@ export class Store {
         WorkerRecord,
         | "status"
         | "providerSessionId"
+        | "forkedFrom"
+        | "forkStrategy"
         | "lastMessage"
         | "lastError"
         | "worktreePath"
@@ -207,6 +227,8 @@ export class Store {
       UPDATE workers SET
         status = ?,
         provider_session_id = ?,
+        forked_from = ?,
+        fork_strategy = ?,
         last_message = ?,
         last_error = ?,
         worktree_path = ?,
@@ -219,6 +241,8 @@ export class Store {
     stmt.run(
       updated.status,
       updated.providerSessionId ?? null,
+      updated.forkedFrom ?? null,
+      updated.forkStrategy ?? null,
       updated.lastMessage ?? null,
       updated.lastError ?? null,
       updated.worktreePath ?? null,
@@ -425,6 +449,8 @@ export class Store {
       permission: row.permission as WorkerRecord["permission"],
       status: row.status as WorkerStatus,
       providerSessionId: row.provider_session_id ?? undefined,
+      forkedFrom: row.forked_from ?? undefined,
+      forkStrategy: (row.fork_strategy ?? undefined) as WorkerRecord["forkStrategy"],
       lastMessage: row.last_message ?? undefined,
       lastError: row.last_error ?? undefined,
       createdAt: row.created_at,

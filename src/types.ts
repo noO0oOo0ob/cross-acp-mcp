@@ -1,4 +1,12 @@
-export type ProviderName = "agy" | "devin" | "codex" | "claude";
+export type BuiltInProviderName = "agy" | "devin" | "codex" | "claude" | "pi";
+
+export type ProviderName = BuiltInProviderName | (string & {});
+
+export type HarnessName = "agy" | "claude" | "codex" | "pi";
+
+export type SessionSourceKind = "agy" | "claude" | "codex" | "pi" | "cross-acp";
+
+export type ForkStrategy = "native_fork" | "portable_context";
 
 export type PermissionPreset = "read-only" | "workspace-auto" | "full-auto";
 
@@ -65,6 +73,8 @@ export interface WorkerRecord {
   permission: PermissionPreset;
   status: WorkerStatus;
   providerSessionId?: string;
+  forkedFrom?: string;
+  forkStrategy?: ForkStrategy;
   lastMessage?: string;
   lastError?: string;
   createdAt: string;
@@ -111,13 +121,22 @@ export interface ProviderOverrideConfig {
   command?: string;
   args?: string[];
   env?: Record<string, string>;
+  description?: string;
+  installHint?: string;
 }
 
 export interface DaemonConfig {
   host: string;
   port: number;
   permissionTimeoutSec: number;
-  providers: Partial<Record<ProviderName, ProviderOverrideConfig>>;
+  providers: Record<string, ProviderOverrideConfig | undefined>;
+}
+
+export interface ForkFromInput {
+  conversation_id: string;
+  source_harness?: "auto" | SessionSourceKind;
+  query_index?: number;
+  max_tokens?: number;
 }
 
 export interface SpawnTaskInput {
@@ -128,6 +147,7 @@ export interface SpawnTaskInput {
   workspace?: WorkspaceMode;
   base_ref?: string;
   permission?: PermissionPreset;
+  fork_from?: ForkFromInput;
 }
 
 export interface SpawnBatchInput {
@@ -143,6 +163,8 @@ export interface SpawnTaskResult {
   status: WorkerStatus | "error";
   worktree_path?: string;
   branch?: string;
+  forked_from?: string;
+  fork_strategy?: ForkStrategy;
   error?: string;
   install_hint?: string;
 }

@@ -57,15 +57,26 @@ rl.on("line", async (line) => {
   }
 
   if (msg.method === "initialize") {
+    const supportFork = process.env.MOCK_SUPPORT_FORK === "1";
     send({
       jsonrpc: "2.0",
       id: msg.id,
       result: {
         protocolVersion: 1,
-        agentCapabilities: { loadSession: true },
+        agentCapabilities: {
+          loadSession: true,
+          ...(supportFork ? { sessionCapabilities: { fork: {} } } : {}),
+        },
         agentInfo: { name: "mock-acp-agent", version: "1.0.0" },
       },
     });
+    return;
+  }
+
+  if (msg.method === "session/fork") {
+    sessionCwd = msg.params?.cwd || process.cwd();
+    const sid = `mock_forked_sess_${++sessionCounter}_from_${msg.params?.sessionId || "unknown"}`;
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: sid } });
     return;
   }
 

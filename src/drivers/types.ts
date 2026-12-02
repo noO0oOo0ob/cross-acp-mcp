@@ -38,6 +38,7 @@ export interface DriverStartOptions {
   permission: PermissionPreset;
   model?: string;
   resumeSessionId?: string;
+  forkSessionId?: string;
   daemonConfig: DaemonConfig;
 }
 
@@ -64,7 +65,7 @@ export interface AgentDriver {
   start(
     options: DriverStartOptions,
     callbacks: DriverCallbacks
-  ): Promise<{ sessionId: string }>;
+  ): Promise<{ sessionId: string; forkedNatively?: boolean }>;
   prompt(text: string): Promise<{ stopReason: string; assistantText: string }>;
   cancel(): Promise<void>;
   stop(): Promise<void>;

@@ -1,11 +1,11 @@
 ---
 name: cross-acp-swarm
-description: Orchestrate multiple local AI coding CLIs (agy, devin, codex, claude) concurrently over ACP via the cross-acp MCP server (Advisor, Committee, and Parallel Implementation patterns).
+description: Orchestrate multiple local AI coding CLIs (agy, devin, codex, claude, pi) concurrently over ACP via the cross-acp MCP server (Advisor, Committee, Parallel Implementation, and Session Forking patterns).
 ---
 
 # cross-acp Swarm Orchestration Guide
 
-Use the 6 atomic `cross-acp` MCP tools (`swarm_spawn`, `swarm_wait`, `swarm_reply`, `swarm_list`, `swarm_inspect`, `swarm_stop`) to coordinate heterogeneous local coding agents cleanly without polluting your context or interrupting the user unnecessarily.
+Use the `cross-acp` MCP tools (`swarm_spawn`, `swarm_wait`, `swarm_reply`, `swarm_list`, `swarm_inspect`, `swarm_stop`, and `session_fork`) to coordinate heterogeneous local coding agents cleanly without polluting your context or interrupting the user unnecessarily.
 
 ## Core Rules
 
@@ -25,7 +25,7 @@ Use the 6 atomic `cross-acp` MCP tools (`swarm_spawn`, `swarm_wait`, `swarm_repl
 - Wait with `swarm_wait(mode="all")`, synthesize its critique, then `swarm_stop`.
 
 ### 2. Committee (Multi-Model Root Cause / Design Review)
-- Batch-spawn 2–3 distinct providers (e.g., `codex`, `claude`, `devin`) in `permission: "read-only"`, `workspace: "inherit"` with the same investigation brief.
+- Batch-spawn 2–3 distinct providers (e.g., `codex`, `claude`, `devin`, `pi`) in `permission: "read-only"`, `workspace: "inherit"` with the same investigation brief.
 - Call `swarm_wait(mode="all")`, compare findings, resolve disagreements, and produce a unified conclusion.
 
 ### 3. Parallel Implementation
@@ -35,3 +35,6 @@ Use the 6 atomic `cross-acp` MCP tools (`swarm_spawn`, `swarm_wait`, `swarm_repl
   - Handle any `waiting_input` immediately with `swarm_reply`.
   - Follow up on `idle` workers with `swarm_reply(message=...)` if tests/fixes are needed.
 - Once all workers finish, inspect diffs (`swarm_inspect(view="diff")`), merge accepted branches, run integration checks, and clean up worktrees via `swarm_stop(..., cleanup_worktree=true)`.
+
+### 4. Branching / Multi-Provider Fork (`fork_from`)
+- Pass `fork_from: { conversation_id, query_index }` on any task in `swarm_spawn` to branch an existing `agy`, `claude`, `codex`, `pi`, or `cross-acp` conversation into isolated git worktrees (even across different CLI providers) to compare competing implementations in parallel.

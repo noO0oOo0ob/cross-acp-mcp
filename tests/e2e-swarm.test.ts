@@ -158,7 +158,7 @@ describe("cross-acp End-to-End Daemon + MCP + ACP Swarm", () => {
     expect(initRes.sessionId).toBeTruthy();
     const sid = initRes.sessionId!;
 
-    // 3. List tools -> verify all 6 atomic tools exist
+    // 3. List tools -> verify all 7 MCP tools exist (6 swarm tools + session_fork)
     const listToolsRes = await mcpPost(
       mcpUrl,
       token,
@@ -169,6 +169,7 @@ describe("cross-acp End-to-End Daemon + MCP + ACP Swarm", () => {
       listToolsRes.json.result as { tools: Array<{ name: string }> }
     ).tools.map((t) => t.name);
     expect(tools.sort()).toEqual([
+      "session_fork",
       "swarm_inspect",
       "swarm_list",
       "swarm_reply",
