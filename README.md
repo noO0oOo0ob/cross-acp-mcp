@@ -1,5 +1,7 @@
 # cross-acp
 
+**English** | [简体中文](./README.zh-CN.md)
+
 **Cross-host multi-CLI swarm orchestration daemon and MCP server over the Agent Client Protocol (ACP).**
 
 Orchestrate `agy`, `devin`, `codex`, `claude`, `pi`, and any custom ACP-compatible CLI concurrently from any MCP-capable Master Agent (Antigravity IDE/App, Claude Code, Codex CLI, Pi, etc.) — with **cross-harness `/fork` session branching**, **zero API reverse-proxy**, **Git worktree isolation**, and **Master-Agent-in-the-loop** permission approvals.
