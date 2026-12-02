@@ -23,6 +23,7 @@
   - [2.5 多 CLI 并发编排（Swarm）](#25-多-cli-并发编排swarm)
   - [2.6 Daemon 服务与终端观测命令](#26-daemon-服务与终端观测命令)
   - [2.7 完整功能与配置参考](#27-完整功能与配置参考)
+- [致谢与声明](#致谢与声明)
 
 ---
 
@@ -322,3 +323,16 @@ cross-acp kill <agent_id...> [--cleanup] [--delete-branch]
 | `logs/daemon.log` | Daemon 运行日志 |
 | `logs/agents/<id>.jsonl` | 单个 Worker 的结构化 ACP 事件流日志 |
 | `worktrees/` | 由 Daemon 托管的隔离 Git Worktree 目录 |
+
+---
+
+## 致谢与声明
+
+`cross-acp` 中的诸多核心设计与实现逻辑参考并借鉴了开源项目 [**T3 Code**](https://github.com/pingdotgg/t3code)（`pingdotgg/t3code`），特此明确声明并致谢，主要包括：
+
+- **跨工具本地会话记录读取**（例如 Antigravity / Claude / Codex / Pi 本地会话文件的只读解析）；
+- **带 Token 预算的上下文交接（Context Handoff）与历史轮次筛选策略**（优先保留首尾关键轮次、压缩中间省略轮次摘要，以及适配 MCP 内联返回大小限制的无损 Handoff 文件机制）；
+- **本地常驻 Daemon 编排与权限拦截体系设计**。
+
+诚挚感谢 T3 Code 的作者与贡献者，以及 [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) 与 [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) 开源社区。
+

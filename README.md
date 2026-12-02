@@ -23,6 +23,7 @@ Orchestrate `agy`, `devin`, `codex`, `claude`, `pi`, and any custom ACP-compatib
   - [2.5 Orchestrating Multi-CLI Swarms](#25-orchestrating-multi-cli-swarms)
   - [2.6 Daemon & Swarm CLI Commands](#26-daemon--swarm-cli-commands)
   - [2.7 Complete Feature Reference](#27-complete-feature-reference)
+- [Acknowledgments](#acknowledgments)
 
 ---
 
@@ -322,3 +323,16 @@ Configure daemon port, approval timeout, built-in provider overrides, or **arbit
 | `logs/daemon.log` | Daemon stdout/stderr log |
 | `logs/agents/<id>.jsonl` | Per-worker normalized ACP event stream |
 | `worktrees/` | Managed isolated Git worktrees for parallel workers |
+
+---
+
+## Acknowledgments
+
+Many core ideas and implementation details in `cross-acp` were directly inspired by and reference [**T3 Code**](https://github.com/pingdotgg/t3code) (`pingdotgg/t3code`), including:
+
+- **Cross-harness session transcript reading** (such as read-only decoding of local Antigravity / Claude / Codex / Pi session files);
+- **Token-budgeted Context Handoff & history selection** (prioritizing recent turns, condensing omitted middle turns, and handling inline MCP payload limits with lossless handoff files);
+- **Local daemon orchestration & permission interception architecture**.
+
+Special thanks to the T3 Code authors and contributors, as well as the [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) and [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) communities.
+
