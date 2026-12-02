@@ -45,8 +45,8 @@ function printUsage(): void {
   console.log(`cross-acp v${version} — Cross-host multi-CLI ACP swarm daemon & MCP server
 
 Environment Setup & Session Fork:
-  cross-acp init [agy|claude|codex|pi|all] [--transport stdio|http]
-                                        Install/update MCP + /fork + skills idempotently
+  cross-acp init [agy|claude|codex|pi|all] [--transport stdio|http] [--no-auto-approve]
+                                        Install/update MCP + /fork + skills + tool allowlists idempotently
   cross-acp fork                        List recent sessions across agy, claude, codex, pi
   cross-acp fork <id> ?                 List numbered queries (#1..#N / -N..-1) in a session
   cross-acp fork <id> [query_idx] [--print]
@@ -572,6 +572,7 @@ async function handleInitCommand(
   }
   const transport: InitTransportMode = transportFlag;
   const noStart = hasFlag(args, "--no-start");
+  const autoApprove = !hasFlag(args, "--no-auto-approve");
 
   // Strip flag values before parsing positional targets
   const filteredArgs: string[] = [];
@@ -590,6 +591,7 @@ async function handleInitCommand(
   const results = initHarnesses({
     targets,
     transport,
+    autoApprove,
     appPaths: paths,
     nodePath: process.execPath,
     cliEntryPath,
@@ -689,7 +691,7 @@ async function handleForkCommand(
 
     let rawId = positionals[0]!;
     let effectiveHarness = sourceHarness;
-    const prefixMatch = /^(agy|claude|codex|pi|cross-acp):(.+)$/i.exec(rawId);
+    const prefixMatch = /^(agy|claude|codex|pi|t3|cross-acp):(.+)$/i.exec(rawId);
     if (prefixMatch?.[1] && prefixMatch[2]) {
       effectiveHarness = prefixMatch[1].toLowerCase() as SessionSourceKind;
       rawId = prefixMatch[2];

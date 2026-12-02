@@ -27,7 +27,7 @@ Parse the text following `/fork` as:
    - Once chosen, call `session_fork` with `action: "fork"`, `conversation_id`, and the chosen `query_index`.
 
 3. **Direct fork (`/fork <conversation_id> [query_index] [follow_up_instructions...]`)**:
-   - Optional prefix on `conversation_id`: if formatted as `<harness>:<id>` where `<harness>` is `agy`, `claude`, `codex`, `pi`, or `cross-acp`, split it into `source_harness` and `conversation_id`; otherwise leave `source_harness: "auto"`.
+   - Optional prefix on `conversation_id`: if formatted as `<harness>:<id>` where `<harness>` is `agy`, `claude`, `codex`, `pi`, `t3`, or `cross-acp`, split it into `source_harness` and `conversation_id`; otherwise leave `source_harness: "auto"`.
    - Inspect the token immediately after `conversation_id`:
      - If it is a non-zero integer matching `/^[+-]?[1-9]\d*$/` (e.g., `3`, `-1`, `-2`):
        - Pass it as `query_index` (`-1` = after last query, `-2` = after second-to-last query, `3` = after 3rd query; all queries after that boundary are excluded).

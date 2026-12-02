@@ -7,6 +7,16 @@ import {
 } from "../drivers/index.js";
 import { getPackageVersion } from "../version.js";
 
+export const CROSS_ACP_MCP_TOOLS = [
+  "swarm_spawn",
+  "swarm_wait",
+  "swarm_reply",
+  "swarm_list",
+  "swarm_inspect",
+  "swarm_stop",
+  "session_fork",
+] as const;
+
 const ProviderSchema = z.string().min(1);
 const SourceHarnessSchema = z.enum([
   "auto",
@@ -14,6 +24,7 @@ const SourceHarnessSchema = z.enum([
   "claude",
   "codex",
   "pi",
+  "t3",
   "cross-acp",
 ]);
 const PermissionSchema = z.enum(["read-only", "workspace-auto", "full-auto"]);
@@ -302,10 +313,10 @@ export function createCrossAcpMcpServer(orchestrator: Orchestrator): McpServer {
     }
   );
 
-  // 7. session_fork — Powers `/fork` across Antigravity (agy), Claude Code, Codex, and Pi
+  // 7. session_fork — Powers `/fork` and `/t3-fork` across Antigravity (agy), Claude Code, Codex, Pi, and T3 Code
   server.tool(
     "session_fork",
-    "Fork or inspect local conversations across Antigravity (agy), Claude Code, Codex, Pi, and cross-acp workers. Supports positive/negative query_index slicing (-1 = after last query, -2 = second-to-last, 3 = after 3rd query), interactive query listing (`list_queries`), and recent session discovery (`list_sessions`).",
+    "Fork or inspect local conversations across Antigravity (agy), Claude Code, Codex, Pi, T3 Code (t3), and cross-acp workers. Supports positive/negative query_index slicing (-1 = after last query, -2 = second-to-last, 3 = after 3rd query), interactive query listing (`list_queries`), and recent session discovery (`list_sessions`).",
     {
       action: z
         .enum(["fork", "list_queries", "list_sessions", "read_turn"])
@@ -317,11 +328,11 @@ export function createCrossAcpMcpServer(orchestrator: Orchestrator): McpServer {
         .string()
         .optional()
         .describe(
-          "Source conversation/session ID or unambiguous prefix (required for fork, list_queries, read_turn)."
+          "Source conversation/session ID, T3 thread_id / nativeId, unambiguous prefix, or direct transcript path (required for fork, list_queries, read_turn)."
         ),
       source_harness: SourceHarnessSchema.optional()
         .default("auto")
-        .describe("Filter or hint source harness ('auto', 'agy', 'claude', 'codex', 'pi', 'cross-acp')."),
+        .describe("Filter or hint source harness ('auto', 'agy', 'claude', 'codex', 'pi', 't3', 'cross-acp')."),
       query_index: z
         .number()
         .int()
@@ -398,7 +409,51 @@ export function createCrossAcpMcpServer(orchestrator: Orchestrator): McpServer {
     }
   );
 
+  // Register MCP Prompt `t3-fork` for T3 Code session forking
+  server.prompt(
+    "t3-fork",
+    "Fork context from an existing T3 Code thread (AGY ACP, Codex, Claude, Devin, etc.) into the current session, optionally truncated at a specific query index.",
+    {
+      args: z
+        .string()
+        .optional()
+        .describe(
+          "Optional `<t3_thread_id|native_id|transcript_path> [query_index|?] [follow-up instructions]`."
+        ),
+    },
+    async ({ args }) => {
+      const raw = (args ?? "").trim();
+      return {
+        messages: [
+          {
+            role: "user",
+            content: {
+              type: "text",
+              text: buildT3ForkPromptInstruction(raw),
+            },
+          },
+        ],
+      };
+    }
+  );
+
   return server;
+}
+
+function buildT3ForkPromptInstruction(rawArgs: string): string {
+  return [
+    `Execute the /t3-fork workflow using the \`session_fork\` MCP tool from \`cross-acp\` with \`source_harness: "t3"\`.`,
+    rawArgs
+      ? `User arguments: \`${rawArgs}\``
+      : `No thread_id was provided — call \`session_fork\` with \`action: "list_sessions"\` and \`source_harness: "t3"\` (passing current workspace \`repo_path\`), ask the user which T3 Code thread to fork, then call \`session_fork\` with \`action: "fork"\` and \`source_harness: "t3"\`.`,
+    `Argument rules:`,
+    `1. Parse \`[thread_id_or_native_id_or_path] [query_index | ?] [follow-up instructions...]\`.`,
+    `2. Always pass \`source_harness: "t3"\` (unless a direct \`.jsonl\` file path is given, in which case \`source_harness: "t3"\` or \`"auto"\` both work).`,
+    `3. If the second token is \`?\`, call \`session_fork(action="list_queries", conversation_id=..., source_harness="t3")\`, let the user choose a query number, then fork at that \`query_index\`.`,
+    `4. If the second token is a non-zero integer (e.g. \`3\`, \`-1\`, \`-2\`), pass it as \`query_index\` (\`-1\` = last query, \`-2\` = second-to-last, \`3\` = 3rd query); treat remaining text as follow-up instructions. Otherwise default \`query_index\` to \`-1\` and treat everything after the ID as follow-up instructions.`,
+    `5. When \`session_fork(action="fork")\` returns \`has_more_in_file: true\`, immediately read \`handoff_file\` once to absorb the complete lossless context.`,
+    `6. If follow-up instructions were given, proceed directly with that task using the forked context. Otherwise briefly confirm the forked T3 thread title, retained query boundary, and modified files in 3-5 lines and wait for the user's next prompt.`,
+  ].join("\n");
 }
 
 function buildForkPromptInstruction(rawArgs: string): string {

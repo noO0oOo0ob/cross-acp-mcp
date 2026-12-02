@@ -37,7 +37,7 @@
 | :--- | :--- | :--- |
 | **多 CLI 并行开发** | 在各自独立的 Git Worktree（`worktree` 模式）中并发拉起多个 Worker（`codex`、`claude`、`agy`、`devin`、`pi`），同时开发不同模块，互不冲突。 | *“把 A 和 B 两个模块拆开，用 cross-acp 分别在独立 worktree 里派给 `codex` 和 `claude` 并发实现，高危审批由你把关，做完汇总 diff 给我。”* |
 | **多模型会诊 / 顾问（Committee / Advisor）** | 以 `read-only` 只读权限并发拉起多个 CLI 审查同一份代码，做安全审计、架构评审或疑难排障，再由主控 Agent 汇总共识。 | *“用 cross-acp 以只读模式并发拉起 `codex` 和 `devin` 审查鉴权模块的安全风险，汇总一致结论给我。”* |
-| **跨工具会话分叉（`/fork`）** | 从本机任意 `agy`、`claude`、`codex`、`pi` 或 `cross-acp` 历史会话中提取干净、带 Token 预算的上下文，支持按任意轮次截断（`-1`、`-2`、`3` 或交互式 `?`），导入当前会话或直接派生隔离 Worker（`fork_from`）。 | `/fork <conversation_id> -2 改用内存缓存走方案 B` |
+| **跨工具会话分叉（`/fork` & `/t3-fork`）** | 从本机任意 `agy`、`claude`、`codex`、`pi`、`t3`（T3 Code）或 `cross-acp` 历史会话中提取干净、带 Token 预算的上下文，支持按任意轮次截断（`-1`、`-2`、`3` 或交互式 `?`），导入当前会话或直接派生隔离 Worker（`fork_from`）。 | `/fork <conversation_id> -2 走方案 B` 或 `/t3-fork <thread_id>` |
 | **接入自定义 ACP CLI** | 在 `~/.cross-acp/config.json` 中注册任意自定义或套壳 ACP CLI，自动暴露给 `cross-acp doctor` 和 `swarm_spawn`。 | *“通过 cross-acp 调用自定义 provider `my-agent` 帮我分析这个模块。”* |
 | **高自主性安全执行** | 通过本机 **Policy Gate**（绝对红线 → `policy.json` → 权限预设）逐条拦截 Worker 权限请求；高危操作暂停 Worker 并通过 `swarm_wait` 唤醒主控 Agent 代审，无需轮询也无需人工死守。 | 自动触发 —— 主控 Agent 通过 `swarm_reply` 审批，也可随时在终端执行 `cross-acp reply` 人工介入。 |
 
@@ -97,7 +97,7 @@ cross-acp doctor
 
 #### 方式 A：一键初始化（推荐）
 
-幂等安装或更新各本机编程工具的 MCP 配置、`/fork` 斜杠命令以及 Swarm 编排 Skill：
+幂等安装或更新各本机编程工具的 MCP 配置、`/fork` 与 `/t3-fork` 斜杠命令以及 Swarm 编排 Skill：
 
 ```bash
 cross-acp init agy      # Antigravity App/IDE + agy CLI (~/.gemini/config/plugins/cross-acp/)
@@ -168,12 +168,27 @@ cross-acp init all      # 一次性配置全部支持的工具（升级后可随
 /fork 222d152f-5e32-4938-9443-5eb6b5d74b7b -2 改用内存缓存实现方案 B
 ```
 
-> **跨工具提示**：会话 ID 会自动在 `agy`、`claude`、`codex`、`pi` 和 `cross-acp` 中检索；也支持用前缀显式指定来源，例如 `claude:<id>`、`codex:<id>`、`pi:<id>`、`agy:<id>` 或 `cross-acp:<id>`。当上下文超出 MCP 内联返回大小时，`session_fork` 会写入完整无损的 `handoff_file` 由 Agent 自动读取。
+> **跨工具提示**：会话 ID 会自动在 `agy`、`claude`、`codex`、`pi`、`t3` 和 `cross-acp` 中检索；也支持用前缀显式指定来源，例如 `claude:<id>`、`codex:<id>`、`pi:<id>`、`agy:<id>`、`t3:<id>` 或 `cross-acp:<id>`。当上下文超出 MCP 内联返回大小时，`session_fork` 会写入完整无损的 `handoff_file` 由 Agent 自动读取。
+
+#### 同步 T3 Code 会话（`/t3-fork`）
+
+T3 Code 将完整线程存在 `~/.t3/userdata/statev2.sqlite` 中（且会把 `agy acp` 隔离在 `~/.t3/userdata/providers/antigravity/.../antigravity-acp/` 下），因此在 Antigravity IDE 侧边栏中看不到。使用 `/t3-fork` 可单独浏览并导入任意 T3 Code 会话（兼容 AGY ACP、Codex、Claude、Devin 等，且自动拼接跨 ACP 重启的完整多轮对话）：
+
+```text
+/t3-fork                                           # 仅浏览并选择最近的 T3 Code 会话
+/t3-fork 930a9623-6169-4882-9660-29c62bbf2aca      # 按 T3 thread_id（或唯一前缀）分叉
+/t3-fork 672723dd-02b2-487c-9737-badac6bbf083      # 按底层 AGY ACP nativeId 自动反查完整 T3 会话
+/t3-fork 930a9623 ?                                # 交互式列出 #1..#N 轮次供选择
+/t3-fork 930a9623 -2 继续按方案 B 实现              # 在倒数第 2 轮后分叉并直接执行后续指令
+```
+
+> 如需自定义 T3 Code 数据目录，可通过环境变量 `T3_STATE_DB` 或 `T3_DATA_DIR` 指定。
 
 #### 在终端中使用
 
 ```bash
 cross-acp fork                                     # 列出最近的本地会话
+cross-acp fork --source t3 --list                  # 仅列出最近的 T3 Code 会话
 cross-acp fork <conversation_id> ?                 # 查看会话中的轮次编号（#1..#N / -N..-1）
 cross-acp fork <conversation_id> -2 --print        # 导出带预算的 Context Handoff Markdown
 cross-acp fork <conversation_id> 3 \
@@ -235,8 +250,9 @@ cross-acp kill <agent_id...> [--cleanup] [--delete-branch]
 | **`swarm_list`** | 按仓库、任务组或状态列出活跃或历史 Worker。 | `repo_path?`, `group_id?`, `include_all?`, `status_filter?` |
 | **`swarm_inspect`** | 按需查看 Worker 的摘要、分页结构化事件日志或 Git Worktree Diff。 | `agent_id`, `view`（`"summary"` \| `"logs"` \| `"diff"`）, `tail_lines?`, `cursor?`, `include_patch?` |
 | **`swarm_stop`** | 停止指定 Worker，并可选清理其隔离 Worktree 和 Git 分支。 | `agent_ids[]`, `cleanup_worktree?`, `delete_branch?` |
-| **`session_fork`** | 在 `agy`、`claude`、`codex`、`pi`、`cross-acp` 之间检索、查看轮次并分叉会话。 | `action`（`"fork"` \| `"list_queries"` \| `"list_sessions"` \| `"read_turn"`）, `conversation_id?`, `source_harness?`, `query_index?`, `max_tokens?` |
+| **`session_fork`** | 在 `agy`、`claude`、`codex`、`pi`、`t3`（T3 Code）、`cross-acp` 之间检索、查看轮次并分叉会话。 | `action`（`"fork"` \| `"list_queries"` \| `"list_sessions"` \| `"read_turn"`）, `conversation_id?`, `source_harness?`, `query_index?`, `max_tokens?` |
 | **`fork` *(MCP Prompt)*** | 在支持 MCP Prompt 的宿主中直接作为 `/fork` 斜杠命令暴露。 | `args?`（`"<conversation_id> [query_index\|?] [后续指令]"`） |
+| **`t3-fork` *(MCP Prompt)*** | 在支持 MCP Prompt 的宿主中直接作为 `/t3-fork` 暴露，专门浏览并分叉 T3 Code 会话（`source_harness: "t3"`）。 | `args?`（`"<thread_id\|native_id\|path> [query_index\|?] [后续指令]"`） |
 
 ---
 

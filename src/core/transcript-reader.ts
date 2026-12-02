@@ -92,7 +92,7 @@ export class TranscriptReader {
 
     const sourcesToSearch: Exclude<SessionSourceKind, "cross-acp">[] =
       sourceHint === "auto"
-        ? ["agy", "claude", "codex", "pi"]
+        ? ["agy", "claude", "codex", "pi", "t3"]
         : [sourceHint];
 
     const matches: Array<{
@@ -100,7 +100,12 @@ export class TranscriptReader {
       id: string;
       filePath: string;
       mtimeMs: number;
-      extra?: { agyRoot?: string; codexTitle?: string; codexCwd?: string };
+      extra?: {
+        agyRoot?: string;
+        codexTitle?: string;
+        codexCwd?: string;
+        t3ThreadId?: string;
+      };
     }> = [];
 
     for (const source of sourcesToSearch) {
@@ -112,6 +117,8 @@ export class TranscriptReader {
         matches.push(...this.findCodexMatches(id));
       } else if (source === "pi") {
         matches.push(...this.findPiMatches(id));
+      } else if (source === "t3") {
+        matches.push(...this.findT3Matches(id));
       }
     }
 
@@ -121,7 +128,7 @@ export class TranscriptReader {
       if (fallbackWorker) return fallbackWorker;
 
       throw new Error(
-        `Conversation "${id}" not found in ${sourceHint === "auto" ? "agy, claude, codex, pi, or cross-acp" : sourceHint}. ` +
+        `Conversation "${id}" not found in ${sourceHint === "auto" ? "agy, claude, codex, pi, t3, or cross-acp" : sourceHint}. ` +
           `Tip: call session_fork with action="list_sessions" to browse available local conversations.`
       );
     }
@@ -163,7 +170,12 @@ export class TranscriptReader {
       id: string;
       filePath: string;
       mtimeMs: number;
-      extra?: { agyRoot?: string; codexTitle?: string; codexCwd?: string };
+      extra?: {
+        agyRoot?: string;
+        codexTitle?: string;
+        codexCwd?: string;
+        t3ThreadId?: string;
+      };
     }> = [];
 
     if (filterSource === "auto" || filterSource === "agy") {
@@ -177,6 +189,9 @@ export class TranscriptReader {
     }
     if (filterSource === "auto" || filterSource === "pi") {
       candidates.push(...this.discoverRecentPiCandidates(limit * 4));
+    }
+    if (filterSource === "t3") {
+      candidates.push(...this.discoverRecentT3Candidates(limit * 4));
     }
 
     candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
@@ -247,7 +262,12 @@ export class TranscriptReader {
     source: Exclude<SessionSourceKind, "cross-acp">,
     id: string,
     filePath: string,
-    extra?: { agyRoot?: string; codexTitle?: string; codexCwd?: string }
+    extra?: {
+      agyRoot?: string;
+      codexTitle?: string;
+      codexCwd?: string;
+      t3ThreadId?: string;
+    }
   ): ParsedSession {
     switch (source) {
       case "agy":
@@ -258,6 +278,8 @@ export class TranscriptReader {
         return this.parseCodexTranscript(id, filePath, extra);
       case "pi":
         return this.parsePiTranscript(id, filePath);
+      case "t3":
+        return this.parseT3Thread(extra?.t3ThreadId ?? id, filePath);
     }
   }
 
@@ -1288,7 +1310,527 @@ export class TranscriptReader {
   }
 
   // ---------------------------------------------------------------------------
-  // 5. cross-acp internal worker (wkr_xxx)
+  // 5. T3 Code (~/.t3/userdata/statev2.sqlite)
+  // ---------------------------------------------------------------------------
+
+  private getT3StateDbPaths(): string[] {
+    const candidates: string[] = [];
+
+    const configuredDb = this.env.T3_STATE_DB?.split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (configuredDb && configuredDb.length > 0) {
+      candidates.push(...configuredDb);
+    }
+
+    const configuredDirs = this.env.T3_DATA_DIR?.split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (configuredDirs && configuredDirs.length > 0) {
+      for (const dir of configuredDirs) {
+        const expanded = path.resolve(expandHome(dir, this.homeDir));
+        candidates.push(path.join(expanded, "statev2.sqlite"));
+        candidates.push(path.join(expanded, "userdata", "statev2.sqlite"));
+      }
+    }
+
+    if (candidates.length === 0) {
+      candidates.push(
+        path.join(this.homeDir, ".t3", "userdata", "statev2.sqlite")
+      );
+    }
+
+    const unique = new Set<string>();
+    for (const c of candidates) {
+      const resolved = path.resolve(expandHome(c, this.homeDir));
+      if (statFileSafe(resolved)) {
+        unique.add(resolved);
+      }
+    }
+    return [...unique];
+  }
+
+  private findT3Matches(idOrPrefix: string) {
+    const out: Array<{
+      source: "t3";
+      id: string;
+      filePath: string;
+      mtimeMs: number;
+      extra: { t3ThreadId: string };
+    }> = [];
+    const queryLower = idOrPrefix.toLowerCase();
+    const prefixPattern = `${queryLower}%`;
+
+    for (const dbPath of this.getT3StateDbPaths()) {
+      const st = statFileSafe(dbPath);
+      if (!st) continue;
+
+      let db: DatabaseSync | undefined;
+      try {
+        db = new DatabaseSync(dbPath, { readOnly: true });
+        const seen = new Set<string>();
+
+        // 1. Match by T3 thread_id (exact or prefix)
+        const threadRows = db
+          .prepare(
+            `SELECT thread_id, updated_at
+             FROM orchestration_v2_projection_threads
+             WHERE lower(thread_id) = ? OR lower(thread_id) LIKE ?
+             ORDER BY updated_at DESC
+             LIMIT 25`
+          )
+          .all(queryLower, prefixPattern) as Array<{
+          thread_id?: unknown;
+          updated_at?: unknown;
+        }>;
+
+        for (const row of threadRows) {
+          if (typeof row.thread_id !== "string" || !row.thread_id) continue;
+          if (seen.has(row.thread_id)) continue;
+          seen.add(row.thread_id);
+          const parsedMtime =
+            typeof row.updated_at === "string" ? Date.parse(row.updated_at) : NaN;
+          out.push({
+            source: "t3",
+            id: row.thread_id,
+            filePath: dbPath,
+            mtimeMs: Number.isFinite(parsedMtime) ? parsedMtime : st.mtimeMs,
+            extra: { t3ThreadId: row.thread_id },
+          });
+        }
+
+        // 2. Match by underlying provider native session ID (e.g. AGY ACP nativeId)
+        try {
+          const nativeRows = db
+            .prepare(
+              `SELECT pt.thread_id, COALESCE(t.updated_at, pt.updated_at) AS updated_at
+               FROM orchestration_v2_projection_provider_threads pt
+               LEFT JOIN orchestration_v2_projection_threads t
+                 ON t.thread_id = pt.thread_id
+               WHERE json_valid(pt.payload_json)
+                 AND (
+                   lower(COALESCE(json_extract(pt.payload_json, '$.nativeThreadRef.nativeId'), '')) = ?
+                   OR lower(COALESCE(json_extract(pt.payload_json, '$.nativeThreadRef.nativeId'), '')) LIKE ?
+                 )
+               ORDER BY updated_at DESC
+               LIMIT 25`
+            )
+            .all(queryLower, prefixPattern) as Array<{
+            thread_id?: unknown;
+            updated_at?: unknown;
+          }>;
+
+          for (const row of nativeRows) {
+            if (typeof row.thread_id !== "string" || !row.thread_id) continue;
+            if (seen.has(row.thread_id)) continue;
+            seen.add(row.thread_id);
+            const parsedMtime =
+              typeof row.updated_at === "string"
+                ? Date.parse(row.updated_at)
+                : NaN;
+            out.push({
+              source: "t3",
+              id: row.thread_id,
+              filePath: dbPath,
+              mtimeMs: Number.isFinite(parsedMtime) ? parsedMtime : st.mtimeMs,
+              extra: { t3ThreadId: row.thread_id },
+            });
+          }
+        } catch {
+          // provider_threads table or json_extract may not exist in older schemas
+        }
+      } catch {
+        // Skip unreadable or non-T3 SQLite database
+      } finally {
+        try {
+          db?.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    return out;
+  }
+
+  private discoverRecentT3Candidates(maxCount: number) {
+    const items: Array<{
+      source: "t3";
+      id: string;
+      filePath: string;
+      mtimeMs: number;
+      extra: { t3ThreadId: string };
+    }> = [];
+
+    for (const dbPath of this.getT3StateDbPaths()) {
+      const st = statFileSafe(dbPath);
+      if (!st) continue;
+
+      let db: DatabaseSync | undefined;
+      try {
+        db = new DatabaseSync(dbPath, { readOnly: true });
+        const rows = db
+          .prepare(
+            `SELECT t.thread_id, t.updated_at
+             FROM orchestration_v2_projection_threads t
+             WHERE t.deleted_at IS NULL
+               AND (
+                 NOT json_valid(t.payload_json)
+                 OR COALESCE(json_extract(t.payload_json, '$.lineage.relationshipToParent'), '') != 'subagent'
+               )
+               AND EXISTS (
+                 SELECT 1
+                 FROM orchestration_v2_projection_messages m
+                 WHERE m.thread_id = t.thread_id
+                   AND m.role = 'user'
+               )
+             ORDER BY t.updated_at DESC
+             LIMIT ?`
+          )
+          .all(maxCount) as Array<{
+          thread_id?: unknown;
+          updated_at?: unknown;
+        }>;
+
+        for (const row of rows) {
+          if (typeof row.thread_id !== "string" || !row.thread_id) continue;
+          const parsedMtime =
+            typeof row.updated_at === "string" ? Date.parse(row.updated_at) : NaN;
+          items.push({
+            source: "t3",
+            id: row.thread_id,
+            filePath: dbPath,
+            mtimeMs: Number.isFinite(parsedMtime) ? parsedMtime : st.mtimeMs,
+            extra: { t3ThreadId: row.thread_id },
+          });
+        }
+      } catch {
+        // Skip unreadable or non-T3 SQLite database
+      } finally {
+        try {
+          db?.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    items.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    return items.slice(0, maxCount);
+  }
+
+  private parseT3Thread(threadId: string, dbPath: string): ParsedSession {
+    const st = fs.statSync(dbPath);
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+
+    try {
+      const threadRow = db
+        .prepare(
+          `SELECT t.thread_id, t.title, t.default_provider, t.created_at, t.updated_at,
+                  t.payload_json, p.workspace_root
+           FROM orchestration_v2_projection_threads t
+           LEFT JOIN projection_projects p
+             ON p.project_id = t.project_id
+           WHERE t.thread_id = ?
+           LIMIT 1`
+        )
+        .get(threadId) as
+        | {
+            thread_id?: unknown;
+            title?: unknown;
+            default_provider?: unknown;
+            created_at?: unknown;
+            updated_at?: unknown;
+            payload_json?: unknown;
+            workspace_root?: unknown;
+          }
+        | undefined;
+
+      if (!threadRow) {
+        throw new Error(`T3 Code thread "${threadId}" was not found in ${dbPath}.`);
+      }
+
+      let cwd: string | undefined;
+      if (typeof threadRow.payload_json === "string") {
+        const parsedThreadPayload = tryParseJsonObject(threadRow.payload_json);
+        if (
+          typeof parsedThreadPayload?.worktreePath === "string" &&
+          parsedThreadPayload.worktreePath.trim()
+        ) {
+          cwd = parsedThreadPayload.worktreePath.trim();
+        }
+      }
+      if (!cwd && typeof threadRow.workspace_root === "string" && threadRow.workspace_root.trim()) {
+        cwd = threadRow.workspace_root.trim();
+      }
+
+      let provider =
+        typeof threadRow.default_provider === "string" && threadRow.default_provider.trim()
+          ? threadRow.default_provider.trim()
+          : undefined;
+      let model: string | undefined;
+
+      try {
+        const sessionRow = db
+          .prepare(
+            `SELECT provider, model, payload_json
+             FROM orchestration_v2_projection_provider_sessions
+             WHERE thread_id = ?
+             ORDER BY updated_at DESC
+             LIMIT 1`
+          )
+          .get(threadId) as
+          | { provider?: unknown; model?: unknown; payload_json?: unknown }
+          | undefined;
+        if (sessionRow) {
+          if (typeof sessionRow.provider === "string" && sessionRow.provider.trim()) {
+            provider = sessionRow.provider.trim();
+          }
+          if (typeof sessionRow.model === "string" && sessionRow.model.trim()) {
+            model = sessionRow.model.trim();
+          }
+          if (!cwd && typeof sessionRow.payload_json === "string") {
+            const parsedSessionPayload = tryParseJsonObject(sessionRow.payload_json);
+            if (
+              typeof parsedSessionPayload?.cwd === "string" &&
+              parsedSessionPayload.cwd.trim()
+            ) {
+              cwd = parsedSessionPayload.cwd.trim();
+            }
+          }
+        }
+      } catch {
+        // Optional metadata table
+      }
+
+      let nativeSessionId: string | undefined;
+      try {
+        const ptRow = db
+          .prepare(
+            `SELECT payload_json
+             FROM orchestration_v2_projection_provider_threads
+             WHERE thread_id = ?
+             ORDER BY updated_at DESC
+             LIMIT 1`
+          )
+          .get(threadId) as { payload_json?: unknown } | undefined;
+        if (typeof ptRow?.payload_json === "string") {
+          const parsedPt = tryParseJsonObject(ptRow.payload_json);
+          const nativeRef = parsedPt?.nativeThreadRef as
+            | Record<string, unknown>
+            | undefined;
+          if (typeof nativeRef?.nativeId === "string" && nativeRef.nativeId.trim()) {
+            nativeSessionId = nativeRef.nativeId.trim();
+          }
+        }
+      } catch {
+        // Optional metadata table
+      }
+
+      // Load turn items (file changes & commands) indexed by run_id
+      const filesByRunId = new Map<string, Set<string>>();
+      const commandsByRunId = new Map<string, string[]>();
+      try {
+        const itemRows = db
+          .prepare(
+            `SELECT turn_item_id, run_id, type, payload_json
+             FROM orchestration_v2_projection_turn_items
+             WHERE thread_id = ?
+               AND type IN ('file_change', 'command_execution')
+             ORDER BY ordinal ASC, rowid ASC`
+          )
+          .all(threadId) as Array<{
+          turn_item_id?: unknown;
+          run_id?: unknown;
+          type?: unknown;
+          payload_json?: unknown;
+        }>;
+
+        for (const item of itemRows) {
+          const runId = typeof item.run_id === "string" ? item.run_id : "";
+          const itemId =
+            typeof item.turn_item_id === "string" ? item.turn_item_id : "";
+          if (!runId || typeof item.payload_json !== "string") continue;
+          const payload = tryParseJsonObject(item.payload_json);
+          if (!payload) continue;
+
+          if (item.type === "file_change") {
+            const fileName =
+              typeof payload.fileName === "string"
+                ? payload.fileName.trim()
+                : typeof payload.path === "string"
+                  ? payload.path.trim()
+                  : "";
+            if (fileName) {
+              let set = filesByRunId.get(runId);
+              if (!set) {
+                set = new Set<string>();
+                filesByRunId.set(runId, set);
+              }
+              set.add(fileName);
+            }
+          } else if (item.type === "command_execution") {
+            if (itemId.includes("workspace-preparation")) continue;
+            const cmd =
+              typeof payload.input === "string"
+                ? payload.input.trim()
+                : typeof payload.command === "string"
+                  ? payload.command.trim()
+                  : "";
+            if (cmd) {
+              let list = commandsByRunId.get(runId);
+              if (!list) {
+                list = [];
+                commandsByRunId.set(runId, list);
+              }
+              list.push(truncateOneLine(cmd, MAX_COMMAND_SUMMARY_LEN));
+            }
+          }
+        }
+      } catch {
+        // Optional turn items table
+      }
+
+      // Load messages ordered chronologically
+      const msgRows = db
+        .prepare(
+          `SELECT role, run_id, created_at, payload_json, search_text
+           FROM orchestration_v2_projection_messages
+           WHERE thread_id = ?
+             AND role IN ('user', 'assistant')
+           ORDER BY created_at ASC, rowid ASC`
+        )
+        .all(threadId) as Array<{
+        role?: unknown;
+        run_id?: unknown;
+        created_at?: unknown;
+        payload_json?: unknown;
+        search_text?: unknown;
+      }>;
+
+      const turns: ParsedTurn[] = [];
+      let currentTurn: {
+        userParts: string[];
+        assistantParts: string[];
+        createdAt?: string;
+        runIds: Set<string>;
+        primaryRunId?: string;
+      } | null = null;
+
+      const flushTurn = () => {
+        if (!currentTurn) return;
+        const userText = currentTurn.userParts.join("\n\n").trim();
+        if (userText.length > 0) {
+          const filesModified = new Set<string>();
+          const commandsRun: string[] = [];
+          for (const rid of currentTurn.runIds) {
+            const runFiles = filesByRunId.get(rid);
+            if (runFiles) {
+              for (const f of runFiles) filesModified.add(f);
+            }
+            const runCmds = commandsByRunId.get(rid);
+            if (runCmds) {
+              commandsRun.push(...runCmds);
+            }
+          }
+          turns.push({
+            index: turns.length + 1,
+            userText,
+            assistantText: currentTurn.assistantParts.join("\n\n").trim(),
+            createdAt: currentTurn.createdAt,
+            filesModified: [...filesModified],
+            commandsRun: commandsRun.slice(0, 15),
+          });
+        }
+        currentTurn = null;
+      };
+
+      for (const msg of msgRows) {
+        const role = typeof msg.role === "string" ? msg.role : "";
+        const runId = typeof msg.run_id === "string" ? msg.run_id : undefined;
+        const createdAt =
+          typeof msg.created_at === "string" ? msg.created_at : undefined;
+        const payload =
+          typeof msg.payload_json === "string"
+            ? tryParseJsonObject(msg.payload_json)
+            : undefined;
+        const rawText =
+          typeof payload?.text === "string"
+            ? payload.text
+            : typeof msg.search_text === "string"
+              ? msg.search_text
+              : "";
+        const text = rawText.trim();
+        if (!text) continue;
+
+        if (role === "user") {
+          // If a user queued/steered another message into the same active run before
+          // any assistant output was emitted, merge it into the same turn.
+          if (
+            currentTurn &&
+            currentTurn.assistantParts.length === 0 &&
+            runId &&
+            currentTurn.primaryRunId === runId
+          ) {
+            currentTurn.userParts.push(text);
+          } else {
+            flushTurn();
+            currentTurn = {
+              userParts: [text],
+              assistantParts: [],
+              createdAt,
+              runIds: new Set(runId ? [runId] : []),
+              primaryRunId: runId,
+            };
+          }
+        } else if (role === "assistant") {
+          if (!currentTurn) continue;
+          currentTurn.assistantParts.push(text);
+          if (runId) currentTurn.runIds.add(runId);
+        }
+      }
+      flushTurn();
+
+      const rawTitle =
+        typeof threadRow.title === "string" && threadRow.title.trim()
+          ? threadRow.title.trim()
+          : undefined;
+      const title =
+        rawTitle ??
+        deriveSessionTitle(turns[0]?.userText) ??
+        `T3 Code thread ${threadId.slice(0, 8)}`;
+
+      const createdAt =
+        typeof threadRow.created_at === "string" ? threadRow.created_at : undefined;
+      const updatedAt =
+        typeof threadRow.updated_at === "string" && threadRow.updated_at.trim()
+          ? threadRow.updated_at.trim()
+          : st.mtime.toISOString();
+
+      return {
+        conversationId: threadId,
+        source: "t3",
+        title,
+        cwd,
+        model,
+        transcriptPath: dbPath,
+        createdAt,
+        updatedAt,
+        turns,
+        nativeSessionId,
+        provider,
+      };
+    } finally {
+      try {
+        db.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 6. cross-acp internal worker (wkr_xxx)
   // ---------------------------------------------------------------------------
 
   private readCrossAcpWorker(agentId: string): ParsedSession | undefined {
@@ -1377,9 +1919,9 @@ function inferSourceFromPath(
   filePath: string,
   hint: "auto" | SessionSourceKind
 ): Exclude<SessionSourceKind, "cross-acp"> {
-  if (hint !== "auto" && hint !== "cross-acp") return hint;
   const normalized = filePath.replace(/\\/g, "/");
   if (normalized.includes("/.system_generated/logs/transcript")) return "agy";
+  if (hint !== "auto" && hint !== "cross-acp" && hint !== "t3") return hint;
   if (normalized.includes("/.claude/")) return "claude";
   if (normalized.includes("/.codex/") || path.basename(normalized).startsWith("rollout-")) {
     return "codex";
@@ -1390,13 +1932,24 @@ function inferSourceFromPath(
 
 function cleanAgyUserInput(raw: string): string {
   const reqMatch = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(raw);
-  if (reqMatch?.[1] !== undefined) {
-    return reqMatch[1].trim();
-  }
-  return raw
+  const base = reqMatch?.[1] !== undefined ? reqMatch[1] : raw;
+  return base
+    .replace(/<t3_code_instructions>[\s\S]*?<\/t3_code_instructions>/gi, "")
     .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, "")
     .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, "")
     .trim();
+}
+
+function tryParseJsonObject(raw: string): Record<string, unknown> | undefined {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // ignore malformed JSON
+  }
+  return undefined;
 }
 
 function decodeAgyToolArgs(raw: unknown): Record<string, unknown> {

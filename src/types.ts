@@ -4,7 +4,7 @@ export type ProviderName = BuiltInProviderName | (string & {});
 
 export type HarnessName = "agy" | "claude" | "codex" | "pi";
 
-export type SessionSourceKind = "agy" | "claude" | "codex" | "pi" | "cross-acp";
+export type SessionSourceKind = "agy" | "claude" | "codex" | "pi" | "t3" | "cross-acp";
 
 export type ForkStrategy = "native_fork" | "portable_context";
 

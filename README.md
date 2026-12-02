@@ -37,7 +37,7 @@ Orchestrate `agy`, `devin`, `codex`, `claude`, `pi`, and any custom ACP-compatib
 | :--- | :--- | :--- |
 | **Parallel Implementation** | Spawns multiple workers (`codex`, `claude`, `agy`, `devin`, `pi`) in isolated Git worktrees (`worktree` mode) to implement independent modules concurrently without file conflicts. | *"Split modules A and B, spawn `codex` and `claude` in separate worktrees via cross-acp, handle routine approvals, and summarize their diffs."* |
 | **Multi-Model Committee / Advisor** | Runs multiple CLIs in `read-only` mode on the same workspace to perform security audits, architecture reviews, or second-opinion debugging, then synthesizes consensus. | *"Run `codex` and `devin` in read-only mode via cross-acp to audit auth security and report consensus findings."* |
-| **Cross-Harness `/fork`** | Imports a clean, token-budgeted context handoff from any local `agy`, `claude`, `codex`, `pi`, or `cross-acp` conversation — sliced at any query boundary (`-1`, `-2`, `3`, or interactive `?`) — into your current session or a newly spawned worker (`fork_from`). | `/fork <conversation_id> -2 Try approach B with an in-memory cache` |
+| **Cross-Harness `/fork` & `/t3-fork`** | Imports a clean, token-budgeted context handoff from any local `agy`, `claude`, `codex`, `pi`, `t3` (T3 Code), or `cross-acp` conversation — sliced at any query boundary (`-1`, `-2`, `3`, or interactive `?`) — into your current session or a newly spawned worker (`fork_from`). | `/fork <conversation_id> -2 Try approach B` or `/t3-fork <thread_id>` |
 | **Bring Your Own ACP CLI** | Registers any custom or wrapper ACP CLI in `~/.cross-acp/config.json` and exposes it automatically to `cross-acp doctor` and `swarm_spawn`. | *"Use my custom provider `my-agent` via cross-acp to inspect this module."* |
 | **Safe Autonomous Execution** | Intercepts every worker tool/command permission request through a local **Policy Gate** (Hard Redlines → `policy.json` → Permission Preset). High-risk actions pause the worker and wake the Master Agent via `swarm_wait` instead of blind execution or busy polling. | Automatic — Master Agent approves/denies via `swarm_reply`, or you intervene from the terminal via `cross-acp reply`. |
 
@@ -97,7 +97,7 @@ cross-acp doctor
 
 #### Option A: One-Command Setup (Recommended)
 
-Idempotently installs or updates MCP configuration, the `/fork` slash command, and swarm orchestration skills across your local coding harnesses:
+Idempotently installs or updates MCP configuration, the `/fork` and `/t3-fork` slash commands, and swarm orchestration skills across your local coding harnesses:
 
 ```bash
 cross-acp init agy      # Antigravity App/IDE + agy CLI (~/.gemini/config/plugins/cross-acp/)
@@ -168,12 +168,27 @@ Open a new session in any initialized harness and run:
 /fork 222d152f-5e32-4938-9443-5eb6b5d74b7b -2 Try approach B using in-memory cache
 ```
 
-> **Cross-harness tip**: Conversation IDs are auto-detected across `agy`, `claude`, `codex`, `pi`, and `cross-acp`. You can also disambiguate explicitly with a prefix such as `claude:<id>`, `codex:<id>`, `pi:<id>`, `agy:<id>`, or `cross-acp:<id>`. When a handoff exceeds the inline MCP size limit, `session_fork` writes the full lossless context to `handoff_file` for the agent to read automatically.
+> **Cross-harness tip**: Conversation IDs are auto-detected across `agy`, `claude`, `codex`, `pi`, `t3`, and `cross-acp`. You can also disambiguate explicitly with a prefix such as `claude:<id>`, `codex:<id>`, `pi:<id>`, `agy:<id>`, `t3:<id>`, or `cross-acp:<id>`. When a handoff exceeds the inline MCP size limit, `session_fork` writes the full lossless context to `handoff_file` for the agent to read automatically.
+
+#### Forking T3 Code Threads (`/t3-fork`)
+
+T3 Code stores its threads in `~/.t3/userdata/statev2.sqlite` (and isolates `agy acp` sessions under `~/.t3/userdata/providers/antigravity/.../antigravity-acp/`), so they do not appear in Antigravity IDE's sidebar. Use `/t3-fork` to browse and import any T3 Code thread (AGY ACP, Codex, Claude, Devin, etc.) — including multi-run threads stitched across ACP restarts:
+
+```text
+/t3-fork                                           # Browse & pick from recent T3 Code threads only
+/t3-fork 930a9623-6169-4882-9660-29c62bbf2aca      # Fork by T3 thread_id (or unambiguous prefix)
+/t3-fork 672723dd-02b2-487c-9737-badac6bbf083      # Fork by underlying AGY ACP nativeId (auto-resolves full T3 thread)
+/t3-fork 930a9623 ?                                # Interactive query picker (#1..#N)
+/t3-fork 930a9623 -2 Continue with approach B      # Fork after second-to-last query with follow-up instructions
+```
+
+> Override the T3 Code database location with `T3_STATE_DB` or `T3_DATA_DIR` if needed.
 
 #### From the Terminal
 
 ```bash
 cross-acp fork                                     # List recent local conversations
+cross-acp fork --source t3 --list                  # List recent T3 Code threads
 cross-acp fork <conversation_id> ?                 # List numbered queries (#1..#N / -N..-1)
 cross-acp fork <conversation_id> -2 --print        # Export budgeted Context Handoff markdown
 cross-acp fork <conversation_id> 3 \
@@ -235,8 +250,9 @@ cross-acp kill <agent_id...> [--cleanup] [--delete-branch]
 | **`swarm_list`** | List active or historical workers filtered by repository, group, or status. | `repo_path?`, `group_id?`, `include_all?`, `status_filter?` |
 | **`swarm_inspect`** | Read a worker's summary, paginated structured event logs, or Git worktree diff on demand. | `agent_id`, `view` (`"summary"` \| `"logs"` \| `"diff"`), `tail_lines?`, `cursor?`, `include_patch?` |
 | **`swarm_stop`** | Stop one or more workers and optionally clean up worktrees and branches. | `agent_ids[]`, `cleanup_worktree?`, `delete_branch?` |
-| **`session_fork`** | Fork or inspect local sessions across `agy`, `claude`, `codex`, `pi`, and `cross-acp`. | `action` (`"fork"` \| `"list_queries"` \| `"list_sessions"` \| `"read_turn"`), `conversation_id?`, `source_harness?`, `query_index?`, `max_tokens?` |
+| **`session_fork`** | Fork or inspect local sessions across `agy`, `claude`, `codex`, `pi`, `t3` (T3 Code), and `cross-acp`. | `action` (`"fork"` \| `"list_queries"` \| `"list_sessions"` \| `"read_turn"`), `conversation_id?`, `source_harness?`, `query_index?`, `max_tokens?` |
 | **`fork` *(MCP Prompt)*** | Exposes `/fork` directly as a slash command in MCP hosts that surface MCP Prompts. | `args?` (`"<conversation_id> [query_index\|?] [instructions]"`) |
+| **`t3-fork` *(MCP Prompt)*** | Exposes `/t3-fork` for browsing and forking T3 Code threads (`source_harness: "t3"`). | `args?` (`"<thread_id\|native_id\|path> [query_index\|?] [instructions]"`) |
 
 ---
 

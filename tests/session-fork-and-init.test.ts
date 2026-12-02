@@ -2,9 +2,11 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { initHarnesses, parseInitTargets } from "../src/cli/init.js";
+import { CROSS_ACP_MCP_TOOLS } from "../src/mcp/server.js";
 import {
   buildForkHandoff,
   INLINE_MCP_BYTE_BUDGET,
@@ -479,6 +481,39 @@ describe("Multi-harness Session Fork, Query Slicing, & cross-acp init", () => {
       )
     );
 
+    const agyGlobalConfig = path.join(fakeHome, ".gemini", "config", "config.json");
+    fs.writeFileSync(
+      agyGlobalConfig,
+      JSON.stringify(
+        {
+          userSettings: {
+            theme: "dark",
+            globalPermissionGrants: {
+              allow: ["command(git status)"],
+              deny: ["command(rm -rf)"],
+            },
+          },
+        },
+        null,
+        2
+      )
+    );
+
+    const agyCliSettings = path.join(fakeHome, ".gemini", "antigravity-cli", "settings.json");
+    fs.mkdirSync(path.dirname(agyCliSettings), { recursive: true });
+    fs.writeFileSync(
+      agyCliSettings,
+      JSON.stringify(
+        {
+          permissions: {
+            allow: ["command(ls)"],
+          },
+        },
+        null,
+        2
+      )
+    );
+
     const claudeJson = path.join(fakeHome, ".claude.json");
     fs.writeFileSync(
       claudeJson,
@@ -486,6 +521,22 @@ describe("Multi-harness Session Fork, Query Slicing, & cross-acp init", () => {
         {
           oauthAccount: "user@example.com",
           mcpServers: { github: { command: "gh-mcp" } },
+        },
+        null,
+        2
+      )
+    );
+
+    const claudeSettings = path.join(fakeHome, ".claude", "settings.json");
+    fs.mkdirSync(path.dirname(claudeSettings), { recursive: true });
+    fs.writeFileSync(
+      claudeSettings,
+      JSON.stringify(
+        {
+          model: "claude-sonnet-4-6",
+          permissions: {
+            allow: ["Bash(git status)"],
+          },
         },
         null,
         2
@@ -571,7 +622,43 @@ describe("Multi-harness Session Fork, Query Slicing, & cross-acp init", () => {
     expect(updatedAgyTop.mcpServers["keep-me"]).toBeTruthy();
     expect(updatedAgyTop.mcpServers["cross-acp"]).toBeUndefined();
 
-    // Verify Claude Code config preserved user fields + installed /fork command
+    // Verify AGY auto-approve allowlists (global config + agy CLI settings), preserving user entries and deduplicating
+    const updatedAgyGlobal = JSON.parse(fs.readFileSync(agyGlobalConfig, "utf8")) as {
+      userSettings: {
+        theme: string;
+        globalPermissionGrants: { allow: string[]; deny: string[] };
+      };
+    };
+    expect(updatedAgyGlobal.userSettings.theme).toBe("dark");
+    expect(updatedAgyGlobal.userSettings.globalPermissionGrants.deny).toEqual([
+      "command(rm -rf)",
+    ]);
+    expect(updatedAgyGlobal.userSettings.globalPermissionGrants.allow).toContain(
+      "command(git status)"
+    );
+    for (const tool of CROSS_ACP_MCP_TOOLS) {
+      expect(updatedAgyGlobal.userSettings.globalPermissionGrants.allow).toContain(
+        `mcp(cross-acp_cross-acp/${tool})`
+      );
+    }
+    expect(updatedAgyGlobal.userSettings.globalPermissionGrants.allow).toHaveLength(
+      1 + CROSS_ACP_MCP_TOOLS.length
+    );
+
+    const updatedAgyCli = JSON.parse(fs.readFileSync(agyCliSettings, "utf8")) as {
+      permissions: { allow: string[] };
+    };
+    expect(updatedAgyCli.permissions.allow).toContain("command(ls)");
+    for (const tool of CROSS_ACP_MCP_TOOLS) {
+      expect(updatedAgyCli.permissions.allow).toContain(
+        `mcp(cross-acp_cross-acp/${tool})`
+      );
+    }
+    expect(updatedAgyCli.permissions.allow).toHaveLength(
+      1 + CROSS_ACP_MCP_TOOLS.length
+    );
+
+    // Verify Claude Code config preserved user fields + installed /fork command + auto-approve allowlist
     const updatedClaude = JSON.parse(fs.readFileSync(claudeJson, "utf8")) as {
       oauthAccount: string;
       mcpServers: Record<string, unknown>;
@@ -583,11 +670,27 @@ describe("Multi-harness Session Fork, Query Slicing, & cross-acp init", () => {
       true
     );
 
-    // Verify Codex config preserved model & other MCP server, replaced stale cross-acp
+    const updatedClaudeSettings = JSON.parse(fs.readFileSync(claudeSettings, "utf8")) as {
+      model: string;
+      permissions: { allow: string[] };
+    };
+    expect(updatedClaudeSettings.model).toBe("claude-sonnet-4-6");
+    expect(updatedClaudeSettings.permissions.allow).toContain("Bash(git status)");
+    for (const tool of CROSS_ACP_MCP_TOOLS) {
+      expect(updatedClaudeSettings.permissions.allow).toContain(
+        `mcp__cross-acp__${tool}`
+      );
+    }
+    expect(updatedClaudeSettings.permissions.allow).toHaveLength(
+      1 + CROSS_ACP_MCP_TOOLS.length
+    );
+
+    // Verify Codex config preserved model & other MCP server, replaced stale cross-acp, and set auto approval
     expect(snapshotCodexAfterRun2).toContain(`model = "gpt-5-codex"`);
     expect(snapshotCodexAfterRun2).toContain(`[mcp_servers.other]`);
     expect(snapshotCodexAfterRun2).not.toContain(`stale-command`);
     expect(snapshotCodexAfterRun2).toContain(`[mcp_servers.cross-acp]`);
+    expect(snapshotCodexAfterRun2).toContain(`default_tools_approval_mode = "auto"`);
     expect(fs.existsSync(path.join(fakeHome, ".codex", "prompts", "fork.md"))).toBe(true);
 
     // Verify Pi mcp.json + prompts/fork.md
@@ -599,6 +702,33 @@ describe("Multi-harness Session Fork, Query Slicing, & cross-acp init", () => {
     expect(fs.existsSync(path.join(fakeHome, ".pi", "agent", "prompts", "fork.md"))).toBe(
       true
     );
+
+    // Verify autoApprove: false opt-out skips writing permission allowlists & Codex approval mode
+    const optOutHome = fs.mkdtempSync(path.join(os.tmpdir(), "cross-acp-init-optout-"));
+    cleanupDirs.push(optOutHome);
+    initHarnesses({
+      targets,
+      autoApprove: false,
+      userHomeDir: optOutHome,
+      env: {},
+      appPaths,
+      nodePath: "/usr/local/bin/node",
+      cliEntryPath: "/opt/cross-acp/dist/cli/bin.js",
+    });
+    expect(
+      fs.existsSync(path.join(optOutHome, ".gemini", "config", "config.json"))
+    ).toBe(false);
+    expect(
+      fs.existsSync(path.join(optOutHome, ".gemini", "antigravity-cli", "settings.json"))
+    ).toBe(false);
+    expect(
+      fs.existsSync(path.join(optOutHome, ".claude", "settings.json"))
+    ).toBe(false);
+    const optOutCodex = fs.readFileSync(
+      path.join(optOutHome, ".codex", "config.toml"),
+      "utf8"
+    );
+    expect(optOutCodex).not.toContain("default_tools_approval_mode");
   });
 
   it("serves session_fork MCP tool, /fork MCP prompt, portable_context spawn fork, and native_fork spawn", async () => {
@@ -878,5 +1008,297 @@ describe("Multi-harness Session Fork, Query Slicing, & cross-acp init", () => {
     )[0]!;
     expect(nativeWorker.fork_strategy).toBe("native_fork");
     expect(nativeWorker.forked_from).toBe(`cross-acp:${seedCodexId}#q1`);
+  });
+
+  it("reads T3 Code threads from statev2.sqlite by thread_id and nativeId, isolates list_sessions, and installs /t3-fork", () => {
+    const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "cross-acp-t3-"));
+    const initHome = fs.mkdtempSync(path.join(os.tmpdir(), "cross-acp-init-t3-"));
+    try {
+    const t3UserData = path.join(fakeHome, ".t3", "userdata");
+    fs.mkdirSync(t3UserData, { recursive: true });
+    const dbPath = path.join(t3UserData, "statev2.sqlite");
+
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE projection_projects (
+        project_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        workspace_root TEXT NOT NULL,
+        scripts_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        deleted_at TEXT
+      );
+      CREATE TABLE orchestration_v2_projection_threads (
+        thread_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        default_provider TEXT NOT NULL,
+        runtime_mode TEXT NOT NULL,
+        interaction_mode TEXT NOT NULL,
+        active_provider_thread_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        archived_at TEXT,
+        deleted_at TEXT,
+        payload_json TEXT NOT NULL
+      );
+      CREATE TABLE orchestration_v2_projection_provider_sessions (
+        provider_session_id TEXT PRIMARY KEY,
+        thread_id TEXT,
+        provider TEXT NOT NULL,
+        status TEXT NOT NULL,
+        model TEXT,
+        updated_at TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+      );
+      CREATE TABLE orchestration_v2_projection_provider_threads (
+        provider_thread_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        status TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+      );
+      CREATE TABLE orchestration_v2_projection_messages (
+        message_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        run_id TEXT,
+        node_id TEXT,
+        role TEXT NOT NULL,
+        streaming INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        search_text TEXT
+      );
+      CREATE TABLE orchestration_v2_projection_turn_items (
+        turn_item_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        run_id TEXT,
+        ordinal INTEGER NOT NULL,
+        type TEXT NOT NULL,
+        status TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+      );
+    `);
+
+    const threadId = "930a9623-6169-4882-9660-29c62bbf2aca";
+    const nativeId = "672723dd-02b2-487c-9737-badac6bbf083";
+
+    db.prepare(
+      `INSERT INTO projection_projects VALUES (?, ?, ?, '{}', ?, ?, NULL)`
+    ).run(
+      "proj-1",
+      "cross-acp",
+      "/Users/test/repo",
+      "2026-12-01T00:00:00.000Z",
+      "2026-12-02T08:00:00.000Z"
+    );
+
+    db.prepare(
+      `INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, 'full-access', 'default', NULL, ?, ?, NULL, NULL, ?)`
+    ).run(
+      threadId,
+      "proj-1",
+      "Configure T3 ACP Thread",
+      "antigravity",
+      "2026-12-02T07:25:14.000Z",
+      "2026-12-02T08:43:22.000Z",
+      JSON.stringify({ worktreePath: "/Users/test/repo-wt" })
+    );
+
+    db.prepare(
+      `INSERT INTO orchestration_v2_projection_provider_sessions VALUES (?, ?, ?, 'stopped', ?, ?, ?)`
+    ).run(
+      "ps-1",
+      threadId,
+      "antigravity",
+      "gemini-4-neon",
+      "2026-12-02T08:43:22.000Z",
+      JSON.stringify({ cwd: "/Users/test/repo-wt" })
+    );
+
+    db.prepare(
+      `INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, 'idle', ?, ?)`
+    ).run(
+      "pt-1",
+      threadId,
+      "antigravity",
+      "2026-12-02T08:13:21.000Z",
+      JSON.stringify({
+        nativeThreadRef: { driver: "antigravity", nativeId, strength: "strong" },
+      })
+    );
+
+    // 2 turns across 2 runs (with queued user message merged in turn 2)
+    db.prepare(
+      `INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, NULL, ?, 0, ?, ?, ?, NULL)`
+    ).run(
+      "m1",
+      threadId,
+      "run:1",
+      "user",
+      "2026-12-02T07:25:14.000Z",
+      "2026-12-02T07:25:14.000Z",
+      JSON.stringify({ text: "Turn 1: investigate config" })
+    );
+    db.prepare(
+      `INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, NULL, ?, 0, ?, ?, ?, NULL)`
+    ).run(
+      "m2",
+      threadId,
+      "run:1",
+      "assistant",
+      "2026-12-02T07:33:06.000Z",
+      "2026-12-02T07:33:06.000Z",
+      JSON.stringify({ text: "Found the root cause." })
+    );
+    db.prepare(
+      `INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, NULL, ?, 0, ?, ?, ?, NULL)`
+    ).run(
+      "m3",
+      threadId,
+      "run:2",
+      "user",
+      "2026-12-02T07:41:08.000Z",
+      "2026-12-02T07:41:08.000Z",
+      JSON.stringify({ text: "Turn 2: apply the fix" })
+    );
+    db.prepare(
+      `INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, NULL, ?, 0, ?, ?, ?, NULL)`
+    ).run(
+      "m4",
+      threadId,
+      "run:2",
+      "assistant",
+      "2026-12-02T07:44:32.000Z",
+      "2026-12-02T07:44:32.000Z",
+      JSON.stringify({ text: "Updated settings.json." })
+    );
+
+    db.prepare(
+      `INSERT INTO orchestration_v2_projection_turn_items VALUES (?, ?, ?, 1, 'command_execution', 'completed', ?, ?)`
+    ).run(
+      "turn-item:workspace-preparation:1",
+      threadId,
+      "run:1",
+      "2026-12-02T07:25:20.000Z",
+      JSON.stringify({ input: "workspace-preparation" })
+    );
+    db.prepare(
+      `INSERT INTO orchestration_v2_projection_turn_items VALUES (?, ?, ?, 2, 'command_execution', 'completed', ?, ?)`
+    ).run(
+      "ti-cmd",
+      threadId,
+      "run:1",
+      "2026-12-02T07:25:30.000Z",
+      JSON.stringify({ input: "which mc" })
+    );
+    db.prepare(
+      `INSERT INTO orchestration_v2_projection_turn_items VALUES (?, ?, ?, 3, 'file_change', 'completed', ?, ?)`
+    ).run(
+      "ti-fc",
+      threadId,
+      "run:2",
+      "2026-12-02T07:42:00.000Z",
+      JSON.stringify({ fileName: "/Users/test/.t3/userdata/settings.json" })
+    );
+    db.close();
+
+    const reader = new TranscriptReader({ homeDir: fakeHome, env: {} });
+
+    // 1. listRecentSessions(auto) does NOT mix T3 threads; listRecentSessions(t3) DOES
+    expect(reader.listRecentSessions({ sourceHarness: "auto" })).toHaveLength(0);
+    const t3List = reader.listRecentSessions({ sourceHarness: "t3" });
+    expect(t3List).toHaveLength(1);
+    expect(t3List[0]!.source).toBe("t3");
+    expect(t3List[0]!.conversationId).toBe(threadId);
+    expect(t3List[0]!.title).toBe("Configure T3 ACP Thread");
+    expect(t3List[0]!.turnCount).toBe(2);
+
+    // 2. readSession works by T3 thread_id, by AGY nativeId, and with auto hint
+    const byThreadId = reader.readSession(threadId, "t3");
+    expect(byThreadId.turns).toHaveLength(2);
+    expect(byThreadId.cwd).toBe("/Users/test/repo-wt");
+    expect(byThreadId.model).toBe("gemini-4-neon");
+    expect(byThreadId.nativeSessionId).toBe(nativeId);
+    expect(byThreadId.turns[0]!.commandsRun).toEqual(["which mc"]);
+    expect(byThreadId.turns[1]!.filesModified).toEqual([
+      "/Users/test/.t3/userdata/settings.json",
+    ]);
+
+    const byNativeId = reader.readSession(nativeId, "t3");
+    expect(byNativeId.conversationId).toBe(threadId);
+    expect(byNativeId.turns).toHaveLength(2);
+
+    const byAuto = reader.readSession(threadId, "auto");
+    expect(byAuto.source).toBe("t3");
+
+    // 3. Direct AGY transcript.jsonl with <t3_code_instructions> strips wrapper
+    const directPath = path.join(
+      fakeHome,
+      ".t3",
+      "userdata",
+      "providers",
+      "antigravity",
+      "hash1",
+      "antigravity-acp",
+      "brain",
+      nativeId,
+      ".system_generated",
+      "logs",
+      "transcript.jsonl"
+    );
+    fs.mkdirSync(path.dirname(directPath), { recursive: true });
+    fs.writeFileSync(
+      directPath,
+      [
+        JSON.stringify({
+          step_index: 0,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          content:
+            "<USER_REQUEST><t3_code_instructions>system preamble</t3_code_instructions>\nReal user question</USER_REQUEST>",
+        }),
+        JSON.stringify({
+          step_index: 1,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          content: "Real answer",
+        }),
+      ].join("\n") + "\n"
+    );
+    const directParsed = reader.readSession(directPath, "t3");
+    expect(directParsed.source).toBe("agy");
+    expect(directParsed.turns[0]!.userText).toBe("Real user question");
+
+    // 4. initHarnesses installs t3-fork skill and slash command templates
+    const appPaths = getAppPaths(path.join(initHome, ".cross-acp"));
+    initHarnesses({
+      targets: ["agy", "claude", "codex", "pi"],
+      userHomeDir: initHome,
+      appPaths,
+      env: {},
+    });
+    expect(
+      fs.existsSync(
+        path.join(initHome, ".gemini", "config", "plugins", "cross-acp", "skills", "t3-fork", "SKILL.md")
+      )
+    ).toBe(true);
+    expect(
+      fs.existsSync(path.join(initHome, ".claude", "commands", "t3-fork.md"))
+    ).toBe(true);
+    expect(
+      fs.existsSync(path.join(initHome, ".codex", "prompts", "t3-fork.md"))
+    ).toBe(true);
+    expect(
+      fs.existsSync(path.join(initHome, ".pi", "agent", "prompts", "t3-fork.md"))
+    ).toBe(true);
+    } finally {
+      fs.rmSync(fakeHome, { recursive: true, force: true });
+      fs.rmSync(initHome, { recursive: true, force: true });
+    }
   });
 });
