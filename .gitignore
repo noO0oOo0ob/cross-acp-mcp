@@ -161,3 +161,6 @@ vite.config.ts.timestamp-*
 dist/
 *.tgz
 .DS_Store
+
+# Local-only agent instructions
+AGENTS.md
