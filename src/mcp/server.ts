@@ -381,35 +381,9 @@ export function createCrossAcpMcpServer(orchestrator: Orchestrator): McpServer {
     }
   );
 
-  // Register MCP Prompt `fork` for hosts that expose MCP prompts directly as slash commands
-  server.prompt(
-    "fork",
-    "Fork context from an existing Antigravity (agy), Claude Code, Codex, or Pi conversation into the current session, optionally truncated at a specific query index.",
-    {
-      args: z
-        .string()
-        .optional()
-        .describe(
-          "Optional `<conversation_id> [query_index|?] [follow-up instructions]`. Example: `222d152f-... -2 switch to approach B`"
-        ),
-    },
-    async ({ args }) => {
-      const raw = (args ?? "").trim();
-      return {
-        messages: [
-          {
-            role: "user",
-            content: {
-              type: "text",
-              text: buildForkPromptInstruction(raw),
-            },
-          },
-        ],
-      };
-    }
-  );
-
   // Register MCP Prompt `t3-fork` for T3 Code session forking
+  // (We intentionally omit a generic `fork` MCP prompt because Claude Code, Codex, and Pi
+  // natively provide `/fork`; AGY receives `/fork` via its plugin bundle.)
   server.prompt(
     "t3-fork",
     "Fork context from an existing T3 Code thread (AGY ACP, Codex, Claude, Devin, etc.) into the current session, optionally truncated at a specific query index.",
@@ -453,20 +427,5 @@ function buildT3ForkPromptInstruction(rawArgs: string): string {
     `4. If the second token is a non-zero integer (e.g. \`3\`, \`-1\`, \`-2\`), pass it as \`query_index\` (\`-1\` = last query, \`-2\` = second-to-last, \`3\` = 3rd query); treat remaining text as follow-up instructions. Otherwise default \`query_index\` to \`-1\` and treat everything after the ID as follow-up instructions.`,
     `5. When \`session_fork(action="fork")\` returns \`has_more_in_file: true\`, immediately read \`handoff_file\` once to absorb the complete lossless context.`,
     `6. If follow-up instructions were given, proceed directly with that task using the forked context. Otherwise briefly confirm the forked T3 thread title, retained query boundary, and modified files in 3-5 lines and wait for the user's next prompt.`,
-  ].join("\n");
-}
-
-function buildForkPromptInstruction(rawArgs: string): string {
-  return [
-    `Execute the /fork workflow using the \`session_fork\` MCP tool from \`cross-acp\`.`,
-    rawArgs
-      ? `User arguments: \`${rawArgs}\``
-      : `No conversation_id was provided — call \`session_fork\` with \`action: "list_sessions"\` (passing current workspace \`repo_path\`), ask the user which session to fork, then call \`session_fork\` with \`action: "fork"\`.`,
-    `Argument rules:`,
-    `1. Parse \`[conversation_id] [query_index | ?] [follow-up instructions...]\`.`,
-    `2. If the second token is \`?\`, call \`session_fork(action="list_queries", conversation_id=...)\`, let the user choose a query number, then fork at that \`query_index\`.`,
-    `3. If the second token is a non-zero integer (e.g. \`3\`, \`-1\`, \`-2\`), pass it as \`query_index\` (\`-1\` = last query, \`-2\` = second-to-last, \`3\` = 3rd query); treat remaining text as follow-up instructions. Otherwise default \`query_index\` to \`-1\` and treat everything after \`conversation_id\` as follow-up instructions.`,
-    `4. When \`session_fork(action="fork")\` returns \`has_more_in_file: true\`, immediately read \`handoff_file\` once to absorb the complete lossless context.`,
-    `5. If follow-up instructions were given, proceed directly with that task using the forked context. Otherwise briefly confirm the forked session title, retained query boundary, and modified files in 3-5 lines and wait for the user's next prompt.`,
   ].join("\n");
 }

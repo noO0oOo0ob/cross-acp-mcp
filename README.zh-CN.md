@@ -97,14 +97,14 @@ cross-acp doctor
 
 #### 方式 A：一键初始化（推荐）
 
-幂等安装或更新各本机编程工具的 MCP 配置、`/fork` 与 `/t3-fork` 斜杠命令以及 Swarm 编排 Skill：
+幂等安装或更新各本机编程工具的 MCP 配置、Swarm 编排 Skill 以及按宿主能力裁剪的会话分叉命令（对已原生内置 `/fork` 的宿主自动跳过多余的 `/fork`，仅保留 `/t3-fork`）：
 
 ```bash
-cross-acp init agy      # Antigravity App/IDE + agy CLI (~/.gemini/config/plugins/cross-acp/)
-cross-acp init claude   # Claude Code (~/.claude.json + ~/.claude/commands/fork.md + skills)
-cross-acp init codex    # Codex (~/.codex/config.toml + ~/.codex/prompts/fork.md + skills)
-cross-acp init pi       # Pi (~/.pi/agent/mcp.json + ~/.pi/agent/prompts/fork.md + skills)
-cross-acp init all      # 一次性配置全部支持的工具（升级后可随时重复执行）
+cross-acp init agy      # Antigravity App/IDE + agy CLI (~/.gemini/config/plugins/cross-acp/: /fork, /t3-fork, swarm)
+cross-acp init claude   # Claude Code (~/.claude.json + ~/.claude/skills/{t3-fork,cross-acp-swarm})
+cross-acp init codex    # Codex (~/.codex/config.toml + ~/.codex/skills/{t3-fork,cross-acp-swarm})
+cross-acp init pi       # Pi (~/.pi/agent/mcp.json + prompts/t3-fork.md + skills/{t3-fork,cross-acp-swarm})
+cross-acp init all      # 一次性配置全部支持的工具（升级重跑会自动清理此前写入的多余 /fork 残留）
 ```
 
 可选参数：
@@ -155,9 +155,11 @@ cross-acp init all      # 一次性配置全部支持的工具（升级后可随
 
 ### 2.4 使用 `/fork`（跨工具会话分叉）
 
-#### 在任意对话中直接使用（`agy`、`claude`、`codex`、`pi`）
+#### 在 Antigravity 中使用 `/fork`
 
-在任意已初始化的宿主中新开一个会话并输入：
+由于 Claude Code、Codex 与 Pi 均已原生内置 `/fork`，`cross-acp init` 仅在 **Antigravity（`agy`）** 中安装 `/fork`（全部宿主均安装 `/t3-fork`，且 `session_fork` MCP 工具在所有宿主中保持可用以支持跨工具分叉）。
+
+在 Antigravity 中新开一个会话并输入：
 
 ```text
 /fork                                              # 浏览并选择最近的本地会话
@@ -251,7 +253,6 @@ cross-acp kill <agent_id...> [--cleanup] [--delete-branch]
 | **`swarm_inspect`** | 按需查看 Worker 的摘要、分页结构化事件日志或 Git Worktree Diff。 | `agent_id`, `view`（`"summary"` \| `"logs"` \| `"diff"`）, `tail_lines?`, `cursor?`, `include_patch?` |
 | **`swarm_stop`** | 停止指定 Worker，并可选清理其隔离 Worktree 和 Git 分支。 | `agent_ids[]`, `cleanup_worktree?`, `delete_branch?` |
 | **`session_fork`** | 在 `agy`、`claude`、`codex`、`pi`、`t3`（T3 Code）、`cross-acp` 之间检索、查看轮次并分叉会话。 | `action`（`"fork"` \| `"list_queries"` \| `"list_sessions"` \| `"read_turn"`）, `conversation_id?`, `source_harness?`, `query_index?`, `max_tokens?` |
-| **`fork` *(MCP Prompt)*** | 在支持 MCP Prompt 的宿主中直接作为 `/fork` 斜杠命令暴露。 | `args?`（`"<conversation_id> [query_index\|?] [后续指令]"`） |
 | **`t3-fork` *(MCP Prompt)*** | 在支持 MCP Prompt 的宿主中直接作为 `/t3-fork` 暴露，专门浏览并分叉 T3 Code 会话（`source_harness: "t3"`）。 | `args?`（`"<thread_id\|native_id\|path> [query_index\|?] [后续指令]"`） |
 
 ---

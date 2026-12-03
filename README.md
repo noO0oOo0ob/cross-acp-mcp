@@ -97,14 +97,14 @@ cross-acp doctor
 
 #### Option A: One-Command Setup (Recommended)
 
-Idempotently installs or updates MCP configuration, the `/fork` and `/t3-fork` slash commands, and swarm orchestration skills across your local coding harnesses:
+Idempotently installs or updates MCP configuration, swarm orchestration skills, and harness-appropriate session fork commands (automatically skipping redundant `/fork` on harnesses that already provide `/fork` natively):
 
 ```bash
-cross-acp init agy      # Antigravity App/IDE + agy CLI (~/.gemini/config/plugins/cross-acp/)
-cross-acp init claude   # Claude Code (~/.claude.json + ~/.claude/commands/fork.md + skills)
-cross-acp init codex    # Codex (~/.codex/config.toml + ~/.codex/prompts/fork.md + skills)
-cross-acp init pi       # Pi (~/.pi/agent/mcp.json + ~/.pi/agent/prompts/fork.md + skills)
-cross-acp init all      # Configure all supported harnesses at once (safe to re-run on updates)
+cross-acp init agy      # Antigravity App/IDE + agy CLI (~/.gemini/config/plugins/cross-acp/: /fork, /t3-fork, swarm)
+cross-acp init claude   # Claude Code (~/.claude.json + ~/.claude/skills/{t3-fork,cross-acp-swarm})
+cross-acp init codex    # Codex (~/.codex/config.toml + ~/.codex/skills/{t3-fork,cross-acp-swarm})
+cross-acp init pi       # Pi (~/.pi/agent/mcp.json + prompts/t3-fork.md + skills/{t3-fork,cross-acp-swarm})
+cross-acp init all      # Configure all supported harnesses at once (also cleans up stale redundant /fork files)
 ```
 
 Optional flags:
@@ -155,9 +155,11 @@ For MCP hosts that only support stdio transports (multiple hosts still share the
 
 ### 2.4 Using `/fork` (Cross-Harness Session Branching)
 
-#### Inside Any Session (`agy`, `claude`, `codex`, `pi`)
+#### Inside Antigravity (`/fork`)
 
-Open a new session in any initialized harness and run:
+Because Claude Code, Codex, and Pi already ship built-in `/fork` commands, `cross-acp init` only installs `/fork` for **Antigravity (`agy`)** (while installing `/t3-fork` everywhere and keeping the `session_fork` MCP tool available to all harnesses for cross-harness handoffs).
+
+Open a new Antigravity session and run:
 
 ```text
 /fork                                              # Browse & pick from recent local sessions
@@ -251,7 +253,6 @@ cross-acp kill <agent_id...> [--cleanup] [--delete-branch]
 | **`swarm_inspect`** | Read a worker's summary, paginated structured event logs, or Git worktree diff on demand. | `agent_id`, `view` (`"summary"` \| `"logs"` \| `"diff"`), `tail_lines?`, `cursor?`, `include_patch?` |
 | **`swarm_stop`** | Stop one or more workers and optionally clean up worktrees and branches. | `agent_ids[]`, `cleanup_worktree?`, `delete_branch?` |
 | **`session_fork`** | Fork or inspect local sessions across `agy`, `claude`, `codex`, `pi`, `t3` (T3 Code), and `cross-acp`. | `action` (`"fork"` \| `"list_queries"` \| `"list_sessions"` \| `"read_turn"`), `conversation_id?`, `source_harness?`, `query_index?`, `max_tokens?` |
-| **`fork` *(MCP Prompt)*** | Exposes `/fork` directly as a slash command in MCP hosts that surface MCP Prompts. | `args?` (`"<conversation_id> [query_index\|?] [instructions]"`) |
 | **`t3-fork` *(MCP Prompt)*** | Exposes `/t3-fork` for browsing and forking T3 Code threads (`source_harness: "t3"`). | `args?` (`"<thread_id\|native_id\|path> [query_index\|?] [instructions]"`) |
 
 ---

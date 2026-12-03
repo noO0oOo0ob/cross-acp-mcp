@@ -46,7 +46,7 @@ function printUsage(): void {
 
 Environment Setup & Session Fork:
   cross-acp init [agy|claude|codex|pi|all] [--transport stdio|http] [--no-auto-approve]
-                                        Install/update MCP + /fork + skills + tool allowlists idempotently
+                                        Install/update MCP + skills (/t3-fork, cross-acp-swarm; +/fork for agy) + allowlists
   cross-acp fork                        List recent sessions across agy, claude, codex, pi
   cross-acp fork <id> ?                 List numbered queries (#1..#N / -N..-1) in a session
   cross-acp fork <id> [query_idx] [--print]
@@ -611,7 +611,7 @@ async function handleInitCommand(
   if (!noStart) {
     try {
       const { baseUrl } = await ensureDaemonRunning(paths, cliEntryPath);
-      console.log(`\nDaemon ready at ${baseUrl} — /fork is ready to use!`);
+      console.log(`\nDaemon ready at ${baseUrl} — cross-acp MCP & skills are ready to use!`);
     } catch (err) {
       console.log(
         `\nNote: daemon was not started automatically (${err instanceof Error ? err.message : String(err)}). It will start on demand via mcp-stdio or \`cross-acp start\`.`

@@ -89,7 +89,6 @@ export function initHarnesses(options: InitHarnessesOptions): HarnessInitResult[
   const forkSkillContent = readBundledSkill("fork");
   const t3ForkSkillContent = readBundledSkill("t3-fork");
   const swarmSkillContent = readBundledSkill("cross-acp-swarm");
-  const slashCommandContent = buildSlashCommandTemplate();
   const t3SlashCommandContent = buildT3SlashCommandTemplate();
 
   const results: HarnessInitResult[] = [];
@@ -124,11 +123,8 @@ export function initHarnesses(options: InitHarnessesOptions): HarnessInitResult[
           stdioEnv,
           mcpHttpUrl,
           authToken,
-          forkSkillContent,
           t3ForkSkillContent,
           swarmSkillContent,
-          slashCommandContent,
-          t3SlashCommandContent,
         })
       );
     } else if (harness === "codex") {
@@ -140,11 +136,8 @@ export function initHarnesses(options: InitHarnessesOptions): HarnessInitResult[
           nodePath,
           cliEntryPath,
           stdioEnv,
-          forkSkillContent,
           t3ForkSkillContent,
           swarmSkillContent,
-          slashCommandContent,
-          t3SlashCommandContent,
         })
       );
     } else if (harness === "pi") {
@@ -159,10 +152,8 @@ export function initHarnesses(options: InitHarnessesOptions): HarnessInitResult[
           stdioEnv,
           mcpHttpUrl,
           authToken,
-          forkSkillContent,
           t3ForkSkillContent,
           swarmSkillContent,
-          slashCommandContent,
           t3SlashCommandContent,
         })
       );
@@ -329,7 +320,7 @@ function initAgy(input: {
   }
 
   notes.push(
-    `Installed Antigravity plugin bundle (/fork & /cross-acp-swarm live in both Antigravity App and agy CLI).`
+    `Installed Antigravity plugin bundle (/fork, /t3-fork & cross-acp-swarm live in both Antigravity App and agy CLI).`
   );
 
   return {
@@ -341,7 +332,10 @@ function initAgy(input: {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Claude Code (`~/.claude.json` + `~/.claude/commands/fork.md` + `~/.claude/skills/*`)
+// 2. Claude Code (`~/.claude.json` + `~/.claude/skills/*`)
+//    Claude Code natively supports /fork and merges commands/ into skills/,
+//    so we only install t3-fork and cross-acp-swarm under skills/ and clean
+//    up any legacy cross-acp-managed /fork or commands/ artifacts.
 // ---------------------------------------------------------------------------
 
 function initClaude(input: {
@@ -354,11 +348,8 @@ function initClaude(input: {
   stdioEnv: Record<string, string>;
   mcpHttpUrl: string;
   authToken: string;
-  forkSkillContent: string;
   t3ForkSkillContent: string;
   swarmSkillContent: string;
-  slashCommandContent: string;
-  t3SlashCommandContent: string;
 }): HarnessInitResult {
   const customClaudeDir = input.env.CLAUDE_CONFIG_DIR?.trim();
   const claudeDir = path.resolve(
@@ -392,17 +383,22 @@ function initClaude(input: {
   upsertJsonMcpServer(claudeJsonPath, "cross-acp", mcpEntry);
   writtenFiles.push(claudeJsonPath);
 
-  const forkCmdPath = path.join(claudeDir, "commands", "fork.md");
-  writeTextAtomic(forkCmdPath, input.slashCommandContent);
-  writtenFiles.push(forkCmdPath);
-
-  const t3ForkCmdPath = path.join(claudeDir, "commands", "t3-fork.md");
-  writeTextAtomic(t3ForkCmdPath, input.t3SlashCommandContent);
-  writtenFiles.push(t3ForkCmdPath);
-
-  const forkSkillPath = path.join(claudeDir, "skills", "fork", "SKILL.md");
-  writeTextAtomic(forkSkillPath, input.forkSkillContent);
-  writtenFiles.push(forkSkillPath);
+  // Clean up redundant /fork and legacy commands/* files previously written by cross-acp
+  removeManagedFileIfExists(
+    path.join(claudeDir, "commands", "fork.md"),
+    notes,
+    "commands/fork.md"
+  );
+  removeManagedFileIfExists(
+    path.join(claudeDir, "commands", "t3-fork.md"),
+    notes,
+    "legacy commands/t3-fork.md"
+  );
+  removeManagedSkillDirIfExists(
+    path.join(claudeDir, "skills", "fork"),
+    notes,
+    "skills/fork"
+  );
 
   const t3ForkSkillPath = path.join(claudeDir, "skills", "t3-fork", "SKILL.md");
   writeTextAtomic(t3ForkSkillPath, input.t3ForkSkillContent);
@@ -433,7 +429,9 @@ function initClaude(input: {
     );
   }
 
-  notes.push(`Configured MCP server "cross-acp" and /fork command for Claude Code.`);
+  notes.push(
+    `Configured MCP server "cross-acp" and skills (/t3-fork, cross-acp-swarm) for Claude Code (skipped /fork since Claude Code supports it natively).`
+  );
 
   return {
     harness: "claude",
@@ -444,7 +442,10 @@ function initClaude(input: {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Codex (`~/.codex/config.toml` + `~/.codex/prompts/fork.md` + `~/.codex/skills/*`)
+// 3. Codex (`~/.codex/config.toml` + `~/.codex/skills/*`)
+//    Codex natively supports /fork and replaced prompts/ with skills/,
+//    so we only install t3-fork and cross-acp-swarm under skills/ and clean
+//    up any legacy cross-acp-managed /fork or prompts/ artifacts.
 // ---------------------------------------------------------------------------
 
 function initCodex(input: {
@@ -454,11 +455,8 @@ function initCodex(input: {
   nodePath: string;
   cliEntryPath: string;
   stdioEnv: Record<string, string>;
-  forkSkillContent: string;
   t3ForkSkillContent: string;
   swarmSkillContent: string;
-  slashCommandContent: string;
-  t3SlashCommandContent: string;
 }): HarnessInitResult {
   const codexDir = path.resolve(
     input.env.CODEX_HOME?.trim()
@@ -482,17 +480,22 @@ function initCodex(input: {
   writeTextAtomic(configTomlPath, updatedToml, 0o600);
   writtenFiles.push(configTomlPath);
 
-  const forkPromptPath = path.join(codexDir, "prompts", "fork.md");
-  writeTextAtomic(forkPromptPath, input.slashCommandContent);
-  writtenFiles.push(forkPromptPath);
-
-  const t3ForkPromptPath = path.join(codexDir, "prompts", "t3-fork.md");
-  writeTextAtomic(t3ForkPromptPath, input.t3SlashCommandContent);
-  writtenFiles.push(t3ForkPromptPath);
-
-  const forkSkillPath = path.join(codexDir, "skills", "fork", "SKILL.md");
-  writeTextAtomic(forkSkillPath, input.forkSkillContent);
-  writtenFiles.push(forkSkillPath);
+  // Clean up redundant /fork and deprecated prompts/* files previously written by cross-acp
+  removeManagedFileIfExists(
+    path.join(codexDir, "prompts", "fork.md"),
+    notes,
+    "prompts/fork.md"
+  );
+  removeManagedFileIfExists(
+    path.join(codexDir, "prompts", "t3-fork.md"),
+    notes,
+    "legacy prompts/t3-fork.md"
+  );
+  removeManagedSkillDirIfExists(
+    path.join(codexDir, "skills", "fork"),
+    notes,
+    "skills/fork"
+  );
 
   const t3ForkSkillPath = path.join(codexDir, "skills", "t3-fork", "SKILL.md");
   writeTextAtomic(t3ForkSkillPath, input.t3ForkSkillContent);
@@ -513,7 +516,7 @@ function initCodex(input: {
     );
   }
   notes.push(
-    `Configured [mcp_servers.cross-acp], prompts/fork.md, and skills/fork in ${codexDir}.`
+    `Configured [mcp_servers.cross-acp] and skills (t3-fork, cross-acp-swarm) in ${codexDir} (skipped /fork since Codex supports it natively).`
   );
 
   return {
@@ -525,7 +528,9 @@ function initCodex(input: {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Pi Coding Agent (`~/.pi/agent/mcp.json` + `~/.pi/agent/prompts/fork.md` + `~/.pi/agent/skills/*`)
+// 4. Pi Coding Agent (`~/.pi/agent/mcp.json` + `~/.pi/agent/prompts/t3-fork.md` + `~/.pi/agent/skills/*`)
+//    Pi natively supports /fork, /tree, and /clone, so we skip /fork and keep
+//    /t3-fork (prompt template + skill) and cross-acp-swarm.
 // ---------------------------------------------------------------------------
 
 function initPi(input: {
@@ -538,10 +543,8 @@ function initPi(input: {
   stdioEnv: Record<string, string>;
   mcpHttpUrl: string;
   authToken: string;
-  forkSkillContent: string;
   t3ForkSkillContent: string;
   swarmSkillContent: string;
-  slashCommandContent: string;
   t3SlashCommandContent: string;
 }): HarnessInitResult {
   const piDir = path.resolve(
@@ -573,17 +576,21 @@ function initPi(input: {
   upsertJsonMcpServer(mcpJsonPath, "cross-acp", mcpEntry);
   writtenFiles.push(mcpJsonPath);
 
-  const forkPromptPath = path.join(piDir, "prompts", "fork.md");
-  writeTextAtomic(forkPromptPath, input.slashCommandContent);
-  writtenFiles.push(forkPromptPath);
+  // Clean up redundant /fork files previously written by cross-acp
+  removeManagedFileIfExists(
+    path.join(piDir, "prompts", "fork.md"),
+    notes,
+    "prompts/fork.md"
+  );
+  removeManagedSkillDirIfExists(
+    path.join(piDir, "skills", "fork"),
+    notes,
+    "skills/fork"
+  );
 
   const t3ForkPromptPath = path.join(piDir, "prompts", "t3-fork.md");
   writeTextAtomic(t3ForkPromptPath, input.t3SlashCommandContent);
   writtenFiles.push(t3ForkPromptPath);
-
-  const forkSkillPath = path.join(piDir, "skills", "fork", "SKILL.md");
-  writeTextAtomic(forkSkillPath, input.forkSkillContent);
-  writtenFiles.push(forkSkillPath);
 
   const t3ForkSkillPath = path.join(piDir, "skills", "t3-fork", "SKILL.md");
   writeTextAtomic(t3ForkSkillPath, input.t3ForkSkillContent);
@@ -604,7 +611,7 @@ function initPi(input: {
     );
   }
   notes.push(
-    `Configured MCP server "cross-acp" (direct exposure), /fork prompt template, and skills in ${piDir}.`
+    `Configured MCP server "cross-acp" (direct exposure), /t3-fork prompt template, and skills (t3-fork, cross-acp-swarm) in ${piDir} (skipped /fork since Pi supports it natively).`
   );
 
   return {
@@ -818,28 +825,37 @@ function readBundledSkill(
   throw new Error(`Bundled skill "${skillName}" not found at ${candidates[0]}`);
 }
 
-function buildSlashCommandTemplate(): string {
-  return [
-    `---`,
-    `description: Fork context from an existing agy, claude, codex, or pi conversation (supports positive/negative query index)`,
-    `argument-hint: "[conversation_id] [query_index|?] [instructions]"`,
-    `---`,
-    `Use the \`session_fork\` MCP tool from \`cross-acp\` to fork an existing conversation into this session.`,
-    ``,
-    `Raw command arguments: $ARGUMENTS`,
-    ``,
-    `Follow these exact steps:`,
-    `1. If no \`conversation_id\` was supplied in the arguments above, call \`session_fork\` with \`action: "list_sessions"\` (passing the current workspace directory as \`repo_path\`), ask the user which session to fork, and then fork the selected \`conversation_id\` with \`query_index: -1\`.`,
-    `2. Otherwise parse \`<conversation_id> [query_index | ?] [follow_up_instructions...]\`:`,
-    `   - If \`conversation_id\` starts with \`agy:\`, \`claude:\`, \`codex:\`, \`pi:\`, \`t3:\`, or \`cross-acp:\`, split that prefix into \`source_harness\`; otherwise pass \`source_harness: "auto"\`.`,
-    `   - If the second token is \`?\`, call \`session_fork\` with \`action: "list_queries"\` and \`conversation_id\`, show the numbered queries (\`#1..#N\` / \`-N..-1\`) so the user can choose a boundary, then fork at that \`query_index\`.`,
-    `   - If the second token is a non-zero integer (\`3\`, \`-1\`, \`-2\`, etc.), pass it as \`query_index\` (\`-1\` = after last query, \`-2\` = after second-to-last query, \`3\` = after 3rd query; later turns are excluded) and treat any remaining words as \`follow_up_instructions\`.`,
-    `   - Otherwise pass \`query_index: -1\` and treat everything after \`conversation_id\` as \`follow_up_instructions\`.`,
-    `3. Call \`session_fork\` with \`action: "fork"\`, \`conversation_id\`, \`source_harness\`, and \`query_index\`.`,
-    `4. If the tool result sets \`has_more_in_file: true\`, immediately read \`handoff_file\` once with your file-read tool so you load the complete un-truncated context handoff.`,
-    `5. Treat the handoff strictly as prior conversation context (do not redo completed work). If \`follow_up_instructions\` is non-empty, execute it immediately now; otherwise confirm the forked session title, query boundary (\`#1..#<resolved_query_index>\`), and modified files in 3–5 concise lines and wait for the user's next message.`,
-    ``,
-  ].join("\n");
+function isCrossAcpManagedFile(filePath: string): boolean {
+  try {
+    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+      return false;
+    }
+    const content = fs.readFileSync(filePath, "utf8");
+    return content.includes("session_fork") && content.includes("cross-acp");
+  } catch {
+    return false;
+  }
+}
+
+function removeManagedFileIfExists(
+  filePath: string,
+  notes: string[],
+  label: string
+): void {
+  if (!isCrossAcpManagedFile(filePath)) return;
+  fs.rmSync(filePath, { force: true });
+  notes.push(`Removed redundant cross-acp managed ${label} (${filePath}).`);
+}
+
+function removeManagedSkillDirIfExists(
+  skillDir: string,
+  notes: string[],
+  label: string
+): void {
+  const skillFile = path.join(skillDir, "SKILL.md");
+  if (!isCrossAcpManagedFile(skillFile)) return;
+  fs.rmSync(skillDir, { recursive: true, force: true });
+  notes.push(`Removed redundant cross-acp managed ${label} (${skillDir}).`);
 }
 
 function buildT3SlashCommandTemplate(): string {

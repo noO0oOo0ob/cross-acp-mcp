@@ -569,6 +569,26 @@ describe("Multi-harness Session Fork, Query Slicing, & cross-acp init", () => {
       JSON.stringify({ mcpServers: { existing: { url: "https://example.com/mcp" } } }, null, 2)
     );
 
+    // Seed stale cross-acp managed /fork & legacy command/prompt artifacts to verify cleanup
+    const staleCrossAcpFiles = [
+      path.join(fakeHome, ".claude", "commands", "fork.md"),
+      path.join(fakeHome, ".claude", "commands", "t3-fork.md"),
+      path.join(fakeHome, ".claude", "skills", "fork", "SKILL.md"),
+      path.join(fakeHome, ".codex", "prompts", "fork.md"),
+      path.join(fakeHome, ".codex", "prompts", "t3-fork.md"),
+      path.join(fakeHome, ".codex", "skills", "fork", "SKILL.md"),
+      path.join(fakeHome, ".pi", "agent", "prompts", "fork.md"),
+      path.join(fakeHome, ".pi", "agent", "skills", "fork", "SKILL.md"),
+    ];
+    for (const stalePath of staleCrossAcpFiles) {
+      fs.mkdirSync(path.dirname(stalePath), { recursive: true });
+      fs.writeFileSync(
+        stalePath,
+        "Use the `session_fork` MCP tool from `cross-acp` to fork.\n",
+        "utf8"
+      );
+    }
+
     const appPaths = getAppPaths(appHome);
     const targets = parseInitTargets(["all"]);
     expect(targets).toEqual(["agy", "claude", "codex", "pi"]);
@@ -658,7 +678,7 @@ describe("Multi-harness Session Fork, Query Slicing, & cross-acp init", () => {
       1 + CROSS_ACP_MCP_TOOLS.length
     );
 
-    // Verify Claude Code config preserved user fields + installed /fork command + auto-approve allowlist
+    // Verify Claude Code config preserved user fields + installed skills/t3-fork only (removed stale /fork & commands/*) + auto-approve allowlist
     const updatedClaude = JSON.parse(fs.readFileSync(claudeJson, "utf8")) as {
       oauthAccount: string;
       mcpServers: Record<string, unknown>;
@@ -666,9 +686,15 @@ describe("Multi-harness Session Fork, Query Slicing, & cross-acp init", () => {
     expect(updatedClaude.oauthAccount).toBe("user@example.com");
     expect(updatedClaude.mcpServers.github).toBeTruthy();
     expect(updatedClaude.mcpServers["cross-acp"]).toBeTruthy();
-    expect(fs.existsSync(path.join(fakeHome, ".claude", "commands", "fork.md"))).toBe(
+    expect(fs.existsSync(path.join(fakeHome, ".claude", "commands", "fork.md"))).toBe(false);
+    expect(fs.existsSync(path.join(fakeHome, ".claude", "commands", "t3-fork.md"))).toBe(false);
+    expect(fs.existsSync(path.join(fakeHome, ".claude", "skills", "fork"))).toBe(false);
+    expect(fs.existsSync(path.join(fakeHome, ".claude", "skills", "t3-fork", "SKILL.md"))).toBe(
       true
     );
+    expect(
+      fs.existsSync(path.join(fakeHome, ".claude", "skills", "cross-acp-swarm", "SKILL.md"))
+    ).toBe(true);
 
     const updatedClaudeSettings = JSON.parse(fs.readFileSync(claudeSettings, "utf8")) as {
       model: string;
@@ -685,23 +711,51 @@ describe("Multi-harness Session Fork, Query Slicing, & cross-acp init", () => {
       1 + CROSS_ACP_MCP_TOOLS.length
     );
 
-    // Verify Codex config preserved model & other MCP server, replaced stale cross-acp, and set auto approval
+    // Verify Codex config preserved model & other MCP server, replaced stale cross-acp, set auto approval,
+    // installed skills/t3-fork & cross-acp-swarm, and removed stale /fork & deprecated prompts/*
     expect(snapshotCodexAfterRun2).toContain(`model = "gpt-5-codex"`);
     expect(snapshotCodexAfterRun2).toContain(`[mcp_servers.other]`);
     expect(snapshotCodexAfterRun2).not.toContain(`stale-command`);
     expect(snapshotCodexAfterRun2).toContain(`[mcp_servers.cross-acp]`);
     expect(snapshotCodexAfterRun2).toContain(`default_tools_approval_mode = "auto"`);
-    expect(fs.existsSync(path.join(fakeHome, ".codex", "prompts", "fork.md"))).toBe(true);
+    expect(fs.existsSync(path.join(fakeHome, ".codex", "prompts", "fork.md"))).toBe(false);
+    expect(fs.existsSync(path.join(fakeHome, ".codex", "prompts", "t3-fork.md"))).toBe(false);
+    expect(fs.existsSync(path.join(fakeHome, ".codex", "skills", "fork"))).toBe(false);
+    expect(fs.existsSync(path.join(fakeHome, ".codex", "skills", "t3-fork", "SKILL.md"))).toBe(
+      true
+    );
+    expect(
+      fs.existsSync(path.join(fakeHome, ".codex", "skills", "cross-acp-swarm", "SKILL.md"))
+    ).toBe(true);
 
-    // Verify Pi mcp.json + prompts/fork.md
+    // Verify Pi mcp.json + prompts/t3-fork.md + skills (removed stale /fork)
     const updatedPi = JSON.parse(fs.readFileSync(piMcp, "utf8")) as {
       mcpServers: Record<string, { exposure?: string }>;
     };
     expect(updatedPi.mcpServers.existing).toBeTruthy();
     expect(updatedPi.mcpServers["cross-acp"]?.exposure).toBe("direct");
-    expect(fs.existsSync(path.join(fakeHome, ".pi", "agent", "prompts", "fork.md"))).toBe(
+    expect(fs.existsSync(path.join(fakeHome, ".pi", "agent", "prompts", "fork.md"))).toBe(false);
+    expect(fs.existsSync(path.join(fakeHome, ".pi", "agent", "skills", "fork"))).toBe(false);
+    expect(fs.existsSync(path.join(fakeHome, ".pi", "agent", "prompts", "t3-fork.md"))).toBe(
       true
     );
+    expect(
+      fs.existsSync(path.join(fakeHome, ".pi", "agent", "skills", "t3-fork", "SKILL.md"))
+    ).toBe(true);
+
+    // Verify user-authored custom fork.md without cross-acp markers is NOT deleted during cleanup
+    const customUserFork = path.join(fakeHome, ".codex", "prompts", "fork.md");
+    fs.mkdirSync(path.dirname(customUserFork), { recursive: true });
+    fs.writeFileSync(customUserFork, "# My personal custom fork note\n", "utf8");
+    initHarnesses({
+      targets: ["codex"],
+      userHomeDir: fakeHome,
+      env: {},
+      appPaths,
+      nodePath: "/usr/local/bin/node",
+      cliEntryPath: "/opt/cross-acp/dist/cli/bin.js",
+    });
+    expect(fs.existsSync(customUserFork)).toBe(true);
 
     // Verify autoApprove: false opt-out skips writing permission allowlists & Codex approval mode
     const optOutHome = fs.mkdtempSync(path.join(os.tmpdir(), "cross-acp-init-optout-"));
@@ -731,7 +785,7 @@ describe("Multi-harness Session Fork, Query Slicing, & cross-acp init", () => {
     expect(optOutCodex).not.toContain("default_tools_approval_mode");
   });
 
-  it("serves session_fork MCP tool, /fork MCP prompt, portable_context spawn fork, and native_fork spawn", async () => {
+  it("serves session_fork MCP tool, /t3-fork MCP prompt (omitting redundant fork prompt), portable_context spawn fork, and native_fork spawn", async () => {
     const appHome = fs.mkdtempSync(path.join(os.tmpdir(), "cross-acp-e2e-fork-app-"));
     const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "cross-acp-e2e-fork-home-"));
     const handoffDir = fs.mkdtempSync(path.join(os.tmpdir(), "cross-acp-e2e-handoffs-"));
@@ -860,7 +914,23 @@ describe("Multi-harness Session Fork, Query Slicing, & cross-acp init", () => {
     expect(String(forkData.handoff_markdown)).toContain("BETA_2");
     expect(String(forkData.handoff_markdown)).not.toContain("GAMMA_3");
 
-    // 2. Call MCP prompts/get for `fork`
+    // 2. Verify MCP prompts/list only exposes `t3-fork` (omits redundant `fork`), and prompts/get works for `t3-fork`
+    const promptsListRes = await mcpPost(
+      mcpUrl,
+      token,
+      {
+        jsonrpc: "2.0",
+        id: 30,
+        method: "prompts/list",
+        params: {},
+      },
+      sid
+    );
+    const promptNames = (
+      (promptsListRes.json.result as { prompts?: Array<{ name: string }> })?.prompts ?? []
+    ).map((p) => p.name);
+    expect(promptNames).toEqual(["t3-fork"]);
+
     const promptRes = await mcpPost(
       mcpUrl,
       token,
@@ -869,13 +939,14 @@ describe("Multi-harness Session Fork, Query Slicing, & cross-acp init", () => {
         id: 3,
         method: "prompts/get",
         params: {
-          name: "fork",
+          name: "t3-fork",
           arguments: { args: `${agyConvId} -2 continue with approach B` },
         },
       },
       sid
     );
     expect(JSON.stringify(promptRes.json)).toContain("session_fork");
+    expect(JSON.stringify(promptRes.json)).toContain('source_harness: \\"t3\\"');
 
     // 3. Spawn an `agy` worker forked from AGY conversation at query_index=2 (portable_context)
     const spawnPortable = await mcpPost(
@@ -1274,7 +1345,7 @@ describe("Multi-harness Session Fork, Query Slicing, & cross-acp init", () => {
     expect(directParsed.source).toBe("agy");
     expect(directParsed.turns[0]!.userText).toBe("Real user question");
 
-    // 4. initHarnesses installs t3-fork skill and slash command templates
+    // 4. initHarnesses installs t3-fork skill across all harnesses (and keeps /fork only for agy)
     const appPaths = getAppPaths(path.join(initHome, ".cross-acp"));
     initHarnesses({
       targets: ["agy", "claude", "codex", "pi"],
@@ -1288,13 +1359,22 @@ describe("Multi-harness Session Fork, Query Slicing, & cross-acp init", () => {
       )
     ).toBe(true);
     expect(
+      fs.existsSync(path.join(initHome, ".claude", "skills", "t3-fork", "SKILL.md"))
+    ).toBe(true);
+    expect(
       fs.existsSync(path.join(initHome, ".claude", "commands", "t3-fork.md"))
+    ).toBe(false);
+    expect(
+      fs.existsSync(path.join(initHome, ".codex", "skills", "t3-fork", "SKILL.md"))
     ).toBe(true);
     expect(
       fs.existsSync(path.join(initHome, ".codex", "prompts", "t3-fork.md"))
-    ).toBe(true);
+    ).toBe(false);
     expect(
       fs.existsSync(path.join(initHome, ".pi", "agent", "prompts", "t3-fork.md"))
+    ).toBe(true);
+    expect(
+      fs.existsSync(path.join(initHome, ".pi", "agent", "skills", "t3-fork", "SKILL.md"))
     ).toBe(true);
     } finally {
       fs.rmSync(fakeHome, { recursive: true, force: true });
