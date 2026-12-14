@@ -4,7 +4,7 @@
 
 **基于 Agent Client Protocol (ACP) 的跨宿主多 CLI 编排守护进程与 MCP Server。**
 
-从任意支持 MCP 的主控 Agent（Antigravity IDE/App、Claude Code、Codex CLI、Pi 等）并发调度 `agy`、`devin`、`codex`、`claude`、`pi` 以及任意自定义 ACP CLI —— 支持**跨工具 `/fork` 会话分叉**、**零 API 反代**、**Git Worktree 隔离**以及 **Master-Agent-in-the-loop 权限审批闭环**。
+从任意支持 MCP 的主控 Agent（Antigravity IDE/App、Claude Code、Codex CLI、Pi 等）并发调度 `agy`、`devin`、`codex`、`claude`、`pi` 以及任意自定义 ACP CLI —— 支持**异步优先与 Fail-Open 生命周期 Hook 自动通知**、**跨工具 `session_query` 检索与 `/xfork` 会话分叉**、**零 API 反代**、**Git Worktree 隔离**以及 **Master-Agent-in-the-loop 权限审批闭环**。
 
 > 想了解完整架构设计与技术细节？请查看 [DESIGN.md](./DESIGN.md)。
 
@@ -18,8 +18,8 @@
 - [2. 怎么用？](#2-怎么用)
   - [2.1 安装](#21-安装)
   - [2.2 支持的 Provider 与前置依赖](#22-支持的-provider-与前置依赖)
-  - [2.3 快速配置（`cross-acp init`）](#23-快速配置cross-acp-init)
-  - [2.4 使用 `/fork`（跨工具会话分叉）](#24-使用-fork跨工具会话分叉)
+  - [2.3 快速配置（`cross-acp init` & `uninit`）](#23-快速配置cross-acp-init--uninit)
+  - [2.4 跨工具会话检索与 `/xfork` 分叉](#24-跨工具会话检索与-xfork-分叉)
   - [2.5 多 CLI 并发编排（Swarm）](#25-多-cli-并发编排swarm)
   - [2.6 Daemon 服务与终端观测命令](#26-daemon-服务与终端观测命令)
   - [2.7 完整功能与配置参考](#27-完整功能与配置参考)
@@ -37,15 +37,15 @@
 | :--- | :--- | :--- |
 | **多 CLI 并行开发** | 在各自独立的 Git Worktree（`worktree` 模式）中并发拉起多个 Worker（`codex`、`claude`、`agy`、`devin`、`pi`），同时开发不同模块，互不冲突。 | *“把 A 和 B 两个模块拆开，用 cross-acp 分别在独立 worktree 里派给 `codex` 和 `claude` 并发实现，高危审批由你把关，做完汇总 diff 给我。”* |
 | **多模型会诊 / 顾问（Committee / Advisor）** | 以 `read-only` 只读权限并发拉起多个 CLI 审查同一份代码，做安全审计、架构评审或疑难排障，再由主控 Agent 汇总共识。 | *“用 cross-acp 以只读模式并发拉起 `codex` 和 `devin` 审查鉴权模块的安全风险，汇总一致结论给我。”* |
-| **跨工具会话分叉（`/fork` & `/t3-fork`）** | 从本机任意 `agy`、`claude`、`codex`、`pi`、`t3`（T3 Code）或 `cross-acp` 历史会话中提取干净、带 Token 预算的上下文，支持按任意轮次截断（`-1`、`-2`、`3` 或交互式 `?`），导入当前会话或直接派生隔离 Worker（`fork_from`）。 | `/fork <conversation_id> -2 走方案 B` 或 `/t3-fork <thread_id>` |
+| **跨工具会话检索与 `/xfork` 分叉** | 通过只读 `session_query` 在本机 `agy`、`claude`、`codex`（含归档）、`pi`、`t3`（T3 Code）、`cross-acp` 会话中统一列表、全文搜索、轮次检查和按需读取；并通过 `/xfork` 按任意轮次边界（`-1`、`-2`、`3` 或交互式 `?`）无缝导入当前宿主或派生隔离 Worker（`fork_from`）。 | `/xfork <session_id> -2 走方案 B` 或 *“查一下我之前在 Codex 和 Claude 里关于鉴权缓存的结论”* |
 | **接入自定义 ACP CLI** | 在 `~/.cross-acp/config.json` 中注册任意自定义或套壳 ACP CLI，自动暴露给 `cross-acp doctor` 和 `swarm_spawn`。 | *“通过 cross-acp 调用自定义 provider `my-agent` 帮我分析这个模块。”* |
 | **高自主性安全执行** | 通过本机 **Policy Gate**（绝对红线 → `policy.json` → 权限预设）逐条拦截 Worker 权限请求；高危操作暂停 Worker 并通过 `swarm_wait` 唤醒主控 Agent 代审，无需轮询也无需人工死守。 | 自动触发 —— 主控 Agent 通过 `swarm_reply` 审批，也可随时在终端执行 `cross-acp reply` 人工介入。 |
 
 ### 为什么坚持纯 ACP 架构？
 
 - **无 API 反代**：所有 Worker 直接复用你本机官方 CLI 可执行文件与现有登录态。
-- **零轮询事件唤醒**：`swarm_wait` 阻塞等待直到有 Worker 需要审批（`waiting_input`）或完成（`any` / `all`）。
-- **多宿主并发无冲突**：可同时在 Antigravity IDE、`agy` CLI、Claude Code、Codex、Pi 中使用，底层共享同一个本地 Daemon 与独立 MCP Session。
+- **异步优先与零轮询通知**：`swarm_spawn` 立即返回让主控 Agent 并行推进其他任务；Fail-Open 生命周期 Hook 自动将完成与待审批通知以 `<cross_acp_notification>` 注入上下文，`swarm_wait(timeout_sec=0)` 支持 0ms 非阻塞批量检查，阻塞等待亦原生支持 MCP Tasks（SEP-1686）。
+- **多宿主并发无冲突**：可同时在 Antigravity IDE、`agy` CLI、Claude Code、Codex、Pi 中使用，底层共享同一个本地 Daemon、独立 MCP Session 及按会话隔离的通知绑定。
 
 ---
 
@@ -93,23 +93,35 @@ cross-acp doctor
 
 ---
 
-### 2.3 快速配置（`cross-acp init`）
+### 2.3 快速配置（`cross-acp init` & `uninit`）
 
 #### 方式 A：一键初始化（推荐）
 
-幂等安装或更新各本机编程工具的 MCP 配置、Swarm 编排 Skill 以及按宿主能力裁剪的会话分叉命令（对已原生内置 `/fork` 的宿主自动跳过多余的 `/fork`，仅保留 `/t3-fork`）：
+幂等安装或更新各本机编程工具的 MCP 配置、统一 `/xfork` 与 Swarm 编排 Skill、自动审批白名单及**默认开启的 Fail-Open 异步通知 Hook**，同时自动清理此前由 `cross-acp` 写入的旧 `/fork` 与 `/t3-fork` 残留：
 
 ```bash
-cross-acp init agy      # Antigravity App/IDE + agy CLI (~/.gemini/config/plugins/cross-acp/: /fork, /t3-fork, swarm)
-cross-acp init claude   # Claude Code (~/.claude.json + ~/.claude/skills/{t3-fork,cross-acp-swarm})
-cross-acp init codex    # Codex (~/.codex/config.toml + ~/.codex/skills/{t3-fork,cross-acp-swarm})
-cross-acp init pi       # Pi (~/.pi/agent/mcp.json + prompts/t3-fork.md + skills/{t3-fork,cross-acp-swarm})
-cross-acp init all      # 一次性配置全部支持的工具（升级重跑会自动清理此前写入的多余 /fork 残留）
+cross-acp init agy      # Antigravity App/IDE + agy CLI (~/.gemini/config/plugins/cross-acp/: MCP、hooks.json、/xfork、swarm)
+cross-acp init claude   # Claude Code (~/.claude.json + ~/.claude/settings.json hooks/白名单 + skills/{xfork,cross-acp-swarm})
+cross-acp init codex    # Codex (~/.codex/config.toml + ~/.codex/hooks.json + skills/{xfork,cross-acp-swarm})
+cross-acp init pi       # Pi (~/.pi/agent/mcp.json + prompts/xfork.md + skills/{xfork,cross-acp-swarm})
+cross-acp init all      # 一次性配置全部支持的工具（自动清理已下线的 /fork 与 /t3-fork 残留）
 ```
 
-可选参数：
-- `--transport stdio|http` — 指定 MCP 传输方式（默认 `stdio`，会自动拉起 Daemon；`http` 直连 `http://127.0.0.1:4789/mcp` 并携带 Bearer Token）。
+`init` 可选参数：
+- `--transport stdio|http` — 指定 MCP 传输方式（默认 `stdio`，自动拉起 Daemon 并支持并发请求与 SSE 通知流；`http` 直连 `http://127.0.0.1:4789/mcp` 并携带 Bearer Token）。
+- `--no-hooks` — 跳过安装宿主生命周期 Hook（或清理此前安装的 cross-acp Hook）。
+- `--no-auto-approve` — 跳过写入 `cross-acp` MCP 工具自动审批白名单。
 - `--no-start` — 仅写入配置文件，不自动启动 Daemon。
+
+精确清理与卸载（`uninit` 仅摘除 `cross-acp` 托管条目，完整保留你自有的 Hook、MCP Server 与设置）：
+
+```bash
+cross-acp uninit all --hooks-only  # 仅卸载 cross-acp 生命周期 Hook，保留 MCP 与 Skills
+cross-acp uninit all               # 全量清理本机各宿主中的 cross-acp Hook、MCP、Skills 与白名单
+cross-acp uninit codex             # 仅清理单个宿主
+```
+
+> **三层 Fail-Open 安全兜底**：每条写入宿主的 Hook 命令均自带二进制存在性外壳、300ms 短超时（且绝不自动拉起 Daemon）及异常静默退出保护（AGY 返回 `{}`，Codex/Claude 输出空串并 `exit 0`）。即便直接卸载了 `cross-acp` CLI 而遗留 Hook 配置，也绝不会报错、卡顿或阻断任何宿主工具。
 
 #### 方式 B：手动配置 MCP Host
 
@@ -153,61 +165,62 @@ cross-acp init all      # 一次性配置全部支持的工具（升级重跑会
 
 ---
 
-### 2.4 使用 `/fork`（跨工具会话分叉）
+### 2.4 跨工具会话检索与 `/xfork` 分叉
 
-#### 在 Antigravity 中使用 `/fork`
+由于 Antigravity、Claude Code、Codex 与 Pi 均已内置同端 `/fork`，`cross-acp` 提供统一无冲突的 **`/xfork`** 命令与只读 **`session_query`** MCP 工具，直接打通本机 **6 大数据源**：`agy`、`claude`、`codex`（含 `archived_sessions/`）、`pi`、`t3`（T3 Code `statev2.sqlite`）以及 `cross-acp` Worker。
 
-由于 Claude Code、Codex 与 Pi 均已原生内置 `/fork`，`cross-acp init` 仅在 **Antigravity（`agy`）** 中安装 `/fork`（全部宿主均安装 `/t3-fork`，且 `session_fork` MCP 工具在所有宿主中保持可用以支持跨工具分叉）。
+#### 在任意宿主中使用 `/xfork`
 
-在 Antigravity 中新开一个会话并输入：
-
-```text
-/fork                                              # 浏览并选择最近的本地会话
-/fork 222d152f-5e32-4938-9443-5eb6b5d74b7b         # 在最后一轮之后分叉（默认 -1）
-/fork 222d152f-5e32-4938-9443-5eb6b5d74b7b -2      # 在倒数第 2 轮之后分叉（丢弃最后一轮）
-/fork 222d152f-5e32-4938-9443-5eb6b5d74b7b 3       # 在第 3 轮之后分叉（排除第 4..N 轮）
-/fork 222d152f-5e32-4938-9443-5eb6b5d74b7b ?       # 交互式列出 #1..#N 轮次供选择
-/fork 222d152f-5e32-4938-9443-5eb6b5d74b7b -2 改用内存缓存实现方案 B
-```
-
-> **跨工具提示**：会话 ID 会自动在 `agy`、`claude`、`codex`、`pi`、`t3` 和 `cross-acp` 中检索；也支持用前缀显式指定来源，例如 `claude:<id>`、`codex:<id>`、`pi:<id>`、`agy:<id>`、`t3:<id>` 或 `cross-acp:<id>`。当上下文超出 MCP 内联返回大小时，`session_fork` 会写入完整无损的 `handoff_file` 由 Agent 自动读取。
-
-#### 同步 T3 Code 会话（`/t3-fork`）
-
-T3 Code 将完整线程存在 `~/.t3/userdata/statev2.sqlite` 中（且会把 `agy acp` 隔离在 `~/.t3/userdata/providers/antigravity/.../antigravity-acp/` 下），因此在 Antigravity IDE 侧边栏中看不到。使用 `/t3-fork` 可单独浏览并导入任意 T3 Code 会话（兼容 AGY ACP、Codex、Claude、Devin 等，且自动拼接跨 ACP 重启的完整多轮对话）：
+无论你当前在 Antigravity、Claude Code、Codex 还是 Pi 中，都可以直接通过 `/xfork` 接续其他工具里的历史对话：
 
 ```text
-/t3-fork                                           # 仅浏览并选择最近的 T3 Code 会话
-/t3-fork 930a9623-6169-4882-9660-29c62bbf2aca      # 按 T3 thread_id（或唯一前缀）分叉
-/t3-fork 672723dd-02b2-487c-9737-badac6bbf083      # 按底层 AGY ACP nativeId 自动反查完整 T3 会话
-/t3-fork 930a9623 ?                                # 交互式列出 #1..#N 轮次供选择
-/t3-fork 930a9623 -2 继续按方案 B 实现              # 在倒数第 2 轮后分叉并直接执行后续指令
+/xfork                                              # 浏览并选择全部 6 大工具中的近期本地会话
+/xfork search 鉴权缓存                               # 跨全部工具全文搜索关键词并返回可见文本片段
+/xfork 222d152f-5e32-4938-9443-5eb6b5d74b7b         # 在最后一轮之后分叉（默认 -1）
+/xfork 222d152f-5e32-4938-9443-5eb6b5d74b7b -2      # 在倒数第 2 轮之后分叉（丢弃最后一轮）
+/xfork 222d152f-5e32-4938-9443-5eb6b5d74b7b 3       # 在第 3 轮之后分叉（排除第 4..N 轮）
+/xfork 222d152f-5e32-4938-9443-5eb6b5d74b7b ?       # 查看轮次索引（#1..#N / -N..-1）后选择分叉点
+/xfork codex:019dd6ba -2 改用内存缓存实现方案 B       # 显式指定来源前缀并直接执行后续指令
 ```
 
-> 如需自定义 T3 Code 数据目录，可通过环境变量 `T3_STATE_DB` 或 `T3_DATA_DIR` 指定。
+> **跨工具解析与使用提示**：
+> - 支持裸 ID、无歧义前缀、T3 `nativeId`、直接 `.jsonl` 路径，以及显式 `<harness>:<id>` 前缀（`agy:`、`claude:`、`codex:`、`pi:`、`t3:`、`cross-acp:`）。
+> - `session_query` 传入 `repo_path` 时为**严格仓库过滤**；省略 `repo_path` 即可跨所有工作区查询或搜索。
+> - 当上下文超出 MCP 内联返回上限（`7.5 KB`）时，`session_fork` 会将完整无损内容写入 `handoff_file` 由 Agent 自动读取。
+> - 如需自定义 T3 Code 数据库路径，可通过环境变量 `T3_STATE_DB` 或 `T3_DATA_DIR` 指定。
 
-#### 在终端中使用
+#### 只查不分叉（`session_query`）
+
+可直接用自然语言让当前 Agent 查询任意历史会话（如 *“查一下我之前在 Codex 和 Claude 里关于限流器的讨论结论”* 或 *“看看会话 `222d152f` 的第 3 轮改了哪些文件”*）。`session_query` 借鉴 Codex 跨会话查询设计，提供 4 级渐进式漏斗：
+1. `list` — 跨 6 大数据源列出轻量元数据并支持游标翻页
+2. `search` — 两阶段全文检索（JSONL 走 `rg` 并自动降级流式扫描，T3 走 SQLite 原生检索），校验可见对话文本并返回紧凑片段；传入 `conversation_id` 时自动切换为**单会话内命中定位**
+3. `inspect` — 查看会话元数据、汇总修改文件及编号轮次索引（`#1..#N` / `-N..-1`）
+4. `read_turns` — 按需读取指定单轮或区间完整内容，带字节预算保护并在超限时溢写无损 `overflow_file`
+
+#### 在终端中使用（`cross-acp session`）
 
 ```bash
-cross-acp fork                                     # 列出最近的本地会话
-cross-acp fork --source t3 --list                  # 仅列出最近的 T3 Code 会话
-cross-acp fork <conversation_id> ?                 # 查看会话中的轮次编号（#1..#N / -N..-1）
-cross-acp fork <conversation_id> -2 --print        # 导出带预算的 Context Handoff Markdown
-cross-acp fork <conversation_id> 3 \
-  --provider codex \
-  --prompt "实现方案 B"                             # 从第 3 轮分叉并直接拉起隔离 Worker
+cross-acp session list [--harness <src>] [--repo <dir>] [--archived]
+cross-acp session search "<关键词>" [--id <session_id>] [--harness <src>] [--repo <dir>]
+cross-acp session inspect <session_id> [--start <n>] [--limit <n>]
+cross-acp session read <session_id> [turn|start..end] [--max-bytes <n>]
+cross-acp session handoff <session_id> [-2] [--print]
 ```
 
 ---
 
 ### 2.5 多 CLI 并发编排（Swarm）
 
-初始化完成后，直接用自然语言向主控 Agent 下达指令即可，内置的 `cross-acp-swarm` Skill 会自动引导它完成完整闭环：
+初始化完成后，直接用自然语言向主控 Agent 下达指令即可，内置的 `cross-acp-swarm` Skill 与 Fail-Open 生命周期 Hook 会自动协同完成异步优先闭环：
 
-1. **派发（Spawn）**：调用 `swarm_spawn` 并发启动一个或多个 Worker（支持设置 `workspace: "worktree"`、`permission`、`model`、`fork_from`）。
-2. **等待（Wait）**：调用 `swarm_wait`（`mode: "any"` 或 `"all"`）零轮询挂起，直到有 Worker 触发权限审批或执行完成。
-3. **审批与续聊（Reply）**：当 Worker 进入 `waiting_input` 时，主控 Agent 审核上下文并调用 `swarm_reply`（`allow_once` / `allow_always` / `deny` / `message`）。
-4. **验收与清理（Inspect & Stop）**：调用 `swarm_inspect`（`summary` / `logs` / `diff`）验收结果，并在完成后通过 `swarm_stop` 清理进程、Worktree 和分支。
+1. **异步派发（Spawn）**：调用 `swarm_spawn` 并发启动一个或多个 Worker（支持设置 `workspace: "worktree"`、`permission`、`model`、`fork_from`），派发后立即返回，Worker 在后台 Daemon 并行运行。
+2. **并行干活 + 自动通知（Mailbox & Hooks）**：主控 Agent 可立即继续推进自己的独立工作。一旦 Worker 完成或触发 `waiting_input` 审批，Daemon 通知收件箱会自动通过宿主 Hook 注入精简的 `<cross_acp_notification>`：
+   - **Antigravity（`agy`）**：`PreInvocation` 在每次模型推理前毫秒级注入未读通知；`Stop` 在回合收尾前防漏（仅对未读完成/审批事件续跑，不会因仍有运行中 Worker 而强行卡住）。
+   - **Codex 与 Claude Code**：`PostToolUse`（`async: true`）绑定 `session_id -> agent_ids` 并在后台静默等待，完成后自动追加上下文（与手动 `swarm_wait` 原子去重），配合 `Stop` 与 `UserPromptSubmit` 收口。
+3. **非阻塞快查或按需收口（Check / Wait）**：可随时调用 `swarm_wait(agent_ids=[...], timeout_sec=0)`（或 `swarm_list(group_id=...)`）0ms 非阻塞查看整批状态与摘要；当当前交付依赖剩余 Worker 时再调用阻塞 `swarm_wait(mode="any" | "all")` 收口。
+4. **审批、验收与清理（Reply / Inspect / Stop）**：遇到 `waiting_input` 时调用 `swarm_reply` 审批/追问，通过 `swarm_inspect`（`summary` / `logs` / `diff`）渐进验收，最后用 `swarm_stop` 清理进程、Worktree 与分支。
+
+> **协议级异步增强（第 3 层）**：`swarm_wait` 已原生支持 **MCP Tasks（SEP-1686）**（`taskSupport: "optional"`），`cross-acp mcp-stdio` 已支持并发请求调度与后台 `GET /mcp` SSE 通知流。如需配合 Claude Code Channels 实时推送，可在 Daemon 环境启用 `CROSS_ACP_CLAUDE_CHANNEL=1`（默认关闭）。
 
 ---
 
@@ -232,6 +245,8 @@ cross-acp uninstall
 ```bash
 cross-acp doctor                                   # 检查 Daemon 及所有内置/自定义 ACP Provider
 cross-acp ls [--all] [--repo <dir>] [--group <id>] # 查看活跃或历史 Worker 列表
+cross-acp wait [agent_id...] [--group <id>] [--repo <dir>] [--mode any|all] [--timeout <0..300>]
+                                                   # 等待 Worker 跃迁，传 --timeout 0 可瞬间非阻塞查看 JSON 快照
 cross-acp logs <agent_id> [-f] [--tail 50]         # 查看或实时跟踪指定 Worker 的结构化事件流
 cross-acp diff <agent_id> [--patch]                # 查看 Worker 的 git status、diff stat 与补丁
 cross-acp reply <agent_id> --allow | --allow-always | --deny [--reason "..."] [--request <id>] | --message "..."
@@ -247,13 +262,14 @@ cross-acp kill <agent_id...> [--cleanup] [--delete-branch]
 | 工具 / Prompt | 用途 | 核心参数 |
 | :--- | :--- | :--- |
 | **`swarm_spawn`** | 并发启动 1 个或多个 ACP Worker，支持 Worktree 隔离、权限预设及会话分叉。 | `repo_path`, `group_id?`, `tasks[]`（`provider`, `role`, `prompt`, `model?`, `workspace?`, `base_ref?`, `permission?`, `fork_from?`） |
-| **`swarm_wait`** | 阻塞等待 Worker 触发审批（`waiting_input`）或完成，彻底消除轮询。 | `agent_ids[]`, `mode?`（`"any"` \| `"all"`）, `timeout_sec?`（`1–300`，默认 `120`） |
+| **`swarm_wait`** | 等待 Worker 进入 `waiting_input` 或终态（`any` \| `all`），传 `timeout_sec=0` 可 0ms 非阻塞批量检查；同时支持 MCP Tasks（SEP-1686）。 | `agent_ids[]?`, `group_id?`, `repo_path?`, `mode?`（`"any"` \| `"all"`）, `timeout_sec?`（`0–300`，默认 `120`） |
 | **`swarm_reply`** | 批准/拒绝待处理权限请求，或向暂停/空闲的 Worker 发送补充指令。 | `agent_id`, `decision?`（`"allow_once"` \| `"allow_always"` \| `"deny"`）, `request_id?`, `reason?`, `message?` |
-| **`swarm_list`** | 按仓库、任务组或状态列出活跃或历史 Worker。 | `repo_path?`, `group_id?`, `include_all?`, `status_filter?` |
+| **`swarm_list`** | 按仓库、任务组或状态列出活跃或历史 Worker（传入 `group_id` 时保留 `completed`/`failed` 状态）。 | `repo_path?`, `group_id?`, `include_all?`, `status_filter?` |
 | **`swarm_inspect`** | 按需查看 Worker 的摘要、分页结构化事件日志或 Git Worktree Diff。 | `agent_id`, `view`（`"summary"` \| `"logs"` \| `"diff"`）, `tail_lines?`, `cursor?`, `include_patch?` |
 | **`swarm_stop`** | 停止指定 Worker，并可选清理其隔离 Worktree 和 Git 分支。 | `agent_ids[]`, `cleanup_worktree?`, `delete_branch?` |
-| **`session_fork`** | 在 `agy`、`claude`、`codex`、`pi`、`t3`（T3 Code）、`cross-acp` 之间检索、查看轮次并分叉会话。 | `action`（`"fork"` \| `"list_queries"` \| `"list_sessions"` \| `"read_turn"`）, `conversation_id?`, `source_harness?`, `query_index?`, `max_tokens?` |
-| **`t3-fork` *(MCP Prompt)*** | 在支持 MCP Prompt 的宿主中直接作为 `/t3-fork` 暴露，专门浏览并分叉 T3 Code 会话（`source_harness: "t3"`）。 | `args?`（`"<thread_id\|native_id\|path> [query_index\|?] [后续指令]"`） |
+| **`session_query`** | 只读跨工具会话中枢（`list` / `search` / `inspect` / `read_turns`），统一打通 `agy`、`claude`、`codex`（含归档）、`pi`、`t3` 与 `cross-acp`。 | `action?`, `conversation_id?`, `source_harness?`, `query?`, `repo_path?`, `include_archived?`, `query_index?`, `start_turn?`, `end_turn?`, `limit?`, `cursor?`, `max_bytes?` |
+| **`session_fork`** | 从任意本地会话按正/负 `query_index` 生成带 Token 预算的跨工具 Context Handoff。 | `conversation_id`, `source_harness?`, `query_index?`, `max_tokens?` |
+| **`xfork` *(MCP Prompt)*** | 统一暴露 `/xfork`，用于在当前宿主中检索、查看并分叉任意本地工具的历史会话。 | `args?`（`"[<id\|harness:id\|path> [query_index\|?] [后续指令]] \| search <关键词>"`） |
 
 ---
 
@@ -336,7 +352,7 @@ cross-acp kill <agent_id...> [--cleanup] [--delete-branch]
 | `config.json` | Daemon 配置以及内置/自定义 ACP Provider 定义 |
 | `policy.json` | 可选的热加载自定义权限规则 |
 | `auth.token` | 自动生成的本地 Bearer 鉴权 Token（权限 `0600`） |
-| `state.sqlite` | Worker 元数据、会话与审批状态持久化数据库 |
+| `state.sqlite` | Worker 元数据、会话与审批状态、通知收件箱及会话绑定持久化数据库 |
 | `logs/daemon.log` | Daemon 运行日志 |
 | `logs/agents/<id>.jsonl` | 单个 Worker 的结构化 ACP 事件流日志 |
 | `worktrees/` | 由 Daemon 托管的隔离 Git Worktree 目录 |

@@ -1,5 +1,7 @@
+import { InMemoryTaskStore } from "@modelcontextprotocol/sdk/experimental/tasks";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { formatWorkerNotifications } from "../core/notifications.js";
 import type { Orchestrator } from "../core/orchestrator.js";
 import {
   BUILT_IN_PROVIDERS,
@@ -14,6 +16,7 @@ export const CROSS_ACP_MCP_TOOLS = [
   "swarm_list",
   "swarm_inspect",
   "swarm_stop",
+  "session_query",
   "session_fork",
 ] as const;
 
@@ -52,11 +55,82 @@ function jsonToolResult(data: unknown, isError = false) {
   };
 }
 
-export function createCrossAcpMcpServer(orchestrator: Orchestrator): McpServer {
-  const server = new McpServer({
-    name: "cross-acp",
-    version: getPackageVersion(),
-  });
+export interface CreateMcpServerOptions {
+  enableClaudeChannel?: boolean;
+  taskStore?: InMemoryTaskStore;
+}
+
+export function createCrossAcpMcpServer(
+  orchestrator: Orchestrator,
+  options: CreateMcpServerOptions = {}
+): McpServer {
+  const enableClaudeChannel =
+    options.enableClaudeChannel ??
+    process.env.CROSS_ACP_CLAUDE_CHANNEL === "1";
+  const taskStore = options.taskStore ?? new InMemoryTaskStore();
+
+  const server = new McpServer(
+    {
+      name: "cross-acp",
+      version: getPackageVersion(),
+    },
+    {
+      taskStore,
+      capabilities: {
+        tasks: {
+          list: {},
+          cancel: {},
+          requests: {
+            tools: {
+              call: {},
+            },
+          },
+        },
+        ...(enableClaudeChannel
+          ? {
+              experimental: {
+                "claude/channel": {},
+              },
+            }
+          : {}),
+      },
+    }
+  );
+
+  // Optional Layer-3 real-time push for Claude Code Channels (strictly opt-in)
+  let unsubscribeNotifications: (() => void) | undefined;
+  if (enableClaudeChannel) {
+    unsubscribeNotifications = orchestrator.onNotification((notification) => {
+      if (!server.isConnected()) return;
+      const content = formatWorkerNotifications([notification]);
+      if (!content) return;
+      void server.server
+        .notification({
+          method: "notifications/claude/channel",
+          params: {
+            content,
+            meta: {
+              source: "cross-acp",
+              agent_id: notification.agentId,
+              provider: notification.provider,
+              role: notification.role,
+              status: notification.status,
+              event_kind: notification.eventKind,
+              ...(notification.groupId ? { group_id: notification.groupId } : {}),
+            },
+          },
+        })
+        .catch(() => undefined);
+    });
+  }
+
+  const origClose = server.close.bind(server);
+  server.close = async () => {
+    unsubscribeNotifications?.();
+    unsubscribeNotifications = undefined;
+    taskStore.cleanup();
+    await origClose();
+  };
 
   const customProviders = getCustomProviderNames(orchestrator.config);
   const allProviderList = [...BUILT_IN_PROVIDERS, ...customProviders].join(", ");
@@ -113,7 +187,7 @@ export function createCrossAcpMcpServer(orchestrator: Orchestrator): McpServer {
                   ),
                 source_harness: SourceHarnessSchema.optional()
                   .default("auto")
-                  .describe("Source harness ('auto' searches agy, claude, codex, pi, cross-acp)."),
+                  .describe("Source harness ('auto' searches agy, claude, codex, pi, t3, cross-acp)."),
                 query_index: z
                   .number()
                   .int()
@@ -154,30 +228,149 @@ export function createCrossAcpMcpServer(orchestrator: Orchestrator): McpServer {
     }
   );
 
-  // 2. swarm_wait
-  server.tool(
+  // 2. swarm_wait (supports blocking wait, timeout_sec=0 instant non-blocking snapshot, and optional MCP Tasks SEP-1686)
+  server.experimental.tasks.registerToolTask(
     "swarm_wait",
-    "Block until target workers transition to waiting_input (immediate wakeup for Master approval/answer) or finish according to mode ('any' | 'all'). Eliminates polling.",
     {
-      agent_ids: z.array(z.string().min(1)).min(1),
-      mode: z.enum(["any", "all"]).optional().default("any"),
-      timeout_sec: z.number().min(1).max(300).optional().default(120),
+      description:
+        "Wait for target workers (by agent_ids, group_id, or repo_path) to enter waiting_input or settle according to mode ('any' | 'all'). Pass timeout_sec=0 for an instant non-blocking batch status check. Also supports MCP Tasks (SEP-1686) when invoked as an async task.",
+      inputSchema: {
+        agent_ids: z
+          .array(z.string().min(1))
+          .optional()
+          .describe("Target worker IDs (optional if group_id or repo_path is provided)."),
+        group_id: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Optional logical task group ID when agent_ids is omitted."),
+        repo_path: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Optional repository root when agent_ids is omitted."),
+        mode: z.enum(["any", "all"]).optional().default("any"),
+        timeout_sec: z
+          .number()
+          .min(0)
+          .max(300)
+          .optional()
+          .default(120)
+          .describe("Max wait duration in seconds (0 = instant non-blocking batch status check, max 300)."),
+      },
+      annotations: { readOnlyHint: true },
+      execution: { taskSupport: "optional" },
     },
-    { readOnlyHint: true },
-    async (args) => {
-      try {
-        const result = await orchestrator.waitForWorkers({
+    {
+      createTask: async (args, extra) => {
+        const hasScope =
+          (args.agent_ids && args.agent_ids.length > 0) ||
+          Boolean(args.group_id) ||
+          Boolean(args.repo_path);
+        const requestedTimeout = args.timeout_sec ?? 120;
+
+        if (!hasScope) {
+          const task = await extra.taskStore.createTask({
+            ttl: 60_000,
+            pollInterval: 100,
+          });
+          await extra.taskStore.storeTaskResult(
+            task.taskId,
+            "failed",
+            jsonToolResult(
+              {
+                error:
+                  "swarm_wait requires at least one of agent_ids, group_id, or repo_path.",
+              },
+              true
+            )
+          );
+          const done = await extra.taskStore.getTask(task.taskId);
+          return { task: done ?? task };
+        }
+
+        const waitInput = {
           agentIds: args.agent_ids,
-          mode: args.mode,
-          timeoutSec: args.timeout_sec,
+          groupId: args.group_id,
+          repoPath: args.repo_path,
+          mode: args.mode ?? "any",
+        };
+
+        // Fast path: evaluate synchronously first so already-settled workers or timeout_sec=0 return in 0ms
+        try {
+          const instant = await orchestrator.waitForWorkers({
+            ...waitInput,
+            timeoutSec: 0,
+          });
+          if (requestedTimeout === 0 || instant.reason !== "running") {
+            const task = await extra.taskStore.createTask({
+              ttl: 60_000,
+              pollInterval: 100,
+            });
+            await extra.taskStore.storeTaskResult(
+              task.taskId,
+              "completed",
+              jsonToolResult(instant)
+            );
+            const done = await extra.taskStore.getTask(task.taskId);
+            return { task: done ?? task };
+          }
+        } catch (err) {
+          const task = await extra.taskStore.createTask({
+            ttl: 60_000,
+            pollInterval: 100,
+          });
+          await extra.taskStore.storeTaskResult(
+            task.taskId,
+            "failed",
+            jsonToolResult(
+              { error: err instanceof Error ? err.message : String(err) },
+              true
+            )
+          );
+          const done = await extra.taskStore.getTask(task.taskId);
+          return { task: done ?? task };
+        }
+
+        // Background wait path (serves both MCP Tasks async callers and automatic polling fallback)
+        const ttlMs = Math.max((requestedTimeout + 60) * 1000, 120_000);
+        const task = await extra.taskStore.createTask({
+          ttl: ttlMs,
+          pollInterval: 200,
         });
-        return jsonToolResult(result);
-      } catch (err) {
-        return jsonToolResult(
-          { error: err instanceof Error ? err.message : String(err) },
-          true
-        );
-      }
+
+        void orchestrator
+          .waitForWorkers({
+            ...waitInput,
+            timeoutSec: requestedTimeout,
+          })
+          .then(async (result) => {
+            await extra.taskStore
+              .storeTaskResult(task.taskId, "completed", jsonToolResult(result))
+              .catch(() => undefined);
+          })
+          .catch(async (err) => {
+            await extra.taskStore
+              .storeTaskResult(
+                task.taskId,
+                "failed",
+                jsonToolResult(
+                  { error: err instanceof Error ? err.message : String(err) },
+                  true
+                )
+              )
+              .catch(() => undefined);
+          });
+
+        return { task };
+      },
+      getTask: async (_args, extra) => {
+        return await extra.taskStore.getTask(extra.taskId);
+      },
+      getTaskResult: async (_args, extra) => {
+        const result = await extra.taskStore.getTaskResult(extra.taskId);
+        return result as ReturnType<typeof jsonToolResult>;
+      },
     }
   );
 
@@ -313,44 +506,148 @@ export function createCrossAcpMcpServer(orchestrator: Orchestrator): McpServer {
     }
   );
 
-  // 7. session_fork — Powers `/fork` and `/t3-fork` across Antigravity (agy), Claude Code, Codex, Pi, and T3 Code
+  // 7. session_query — Read-only cross-harness session discovery, full-text search, inspection, and budgeted turn reading
   server.tool(
-    "session_fork",
-    "Fork or inspect local conversations across Antigravity (agy), Claude Code, Codex, Pi, T3 Code (t3), and cross-acp workers. Supports positive/negative query_index slicing (-1 = after last query, -2 = second-to-last, 3 = after 3rd query), interactive query listing (`list_queries`), and recent session discovery (`list_sessions`).",
+    "session_query",
+    "Read-only cross-harness session query tool across Antigravity (agy), Claude Code, Codex (active & archived), Pi, T3 Code (t3), and cross-acp workers. Supports progressive disclosure: `list` (recent metadata), `search` (cross-session full-text search OR intra-session occurrence search when conversation_id is provided), `inspect` (metadata + numbered turn index #1..#N / -N..-1), and `read_turns` (budgeted full turn text with overflow file fallback). Passing `repo_path` strictly filters to that workspace; omit `repo_path` to query across all workspaces.",
     {
       action: z
-        .enum(["fork", "list_queries", "list_sessions", "read_turn"])
+        .enum(["list", "search", "inspect", "read_turns"])
         .optional()
         .describe(
-          "Action: 'fork' (default if conversation_id given), 'list_queries' (list numbered turns #1..#N for picker), 'list_sessions' (browse recent sessions), or 'read_turn' (read full omitted turn)."
+          "Query action (auto-inferred if omitted: list when no id/query, search when query given, inspect when only conversation_id given, read_turns when conversation_id + turn selector given)."
         ),
       conversation_id: z
         .string()
         .optional()
         .describe(
-          "Source conversation/session ID, T3 thread_id / nativeId, unambiguous prefix, or direct transcript path (required for fork, list_queries, read_turn)."
+          "Target session/thread ID, unambiguous prefix, `<harness>:<id>`, T3 nativeId, or direct `.jsonl` transcript path."
         ),
       source_harness: SourceHarnessSchema.optional()
         .default("auto")
-        .describe("Filter or hint source harness ('auto', 'agy', 'claude', 'codex', 'pi', 't3', 'cross-acp')."),
+        .describe(
+          "Source harness filter or hint ('auto', 'agy', 'claude', 'codex', 'pi', 't3', 'cross-acp')."
+        ),
+      query: z
+        .string()
+        .optional()
+        .describe(
+          "Case-insensitive literal search term for `search` (searches all sessions if conversation_id omitted, or occurrences inside that session if conversation_id given)."
+        ),
+      repo_path: z
+        .string()
+        .optional()
+        .describe(
+          "Strict workspace/repo path filter for `list` and `search`. Omit to query sessions across all workspaces."
+        ),
+      include_archived: z
+        .boolean()
+        .optional()
+        .describe(
+          "Include archived Codex/T3 sessions (defaults to false for `list`, true for `search`/`inspect`/`read_turns`)."
+        ),
       query_index: z
         .number()
         .int()
         .optional()
         .describe(
-          "1-based query boundary: -1 (default) = after last query, -2 = after second-to-last query, 3 = after 3rd query (later queries are excluded)."
+          "Single-turn selector for `read_turns` (1-based positive 1..N or negative -N..-1, e.g. -1 = last turn)."
         ),
-      repo_path: z
-        .string()
+      start_turn: z
+        .number()
+        .int()
         .optional()
-        .describe("Optional workspace/repo path to prioritize matching sessions in `list_sessions`."),
+        .describe(
+          "Start turn index for `read_turns` or `inspect` windowing (supports positive 1..N or negative -N..-1)."
+        ),
+      end_turn: z
+        .number()
+        .int()
+        .optional()
+        .describe(
+          "Inclusive end turn index for `read_turns` (supports positive 1..N or negative -N..-1)."
+        ),
+      include_tools: z
+        .boolean()
+        .optional()
+        .default(true)
+        .describe(
+          "Include `files_modified` and `commands_run` metadata in `read_turns` and intra-session `search` (default true)."
+        ),
       limit: z
         .number()
         .int()
         .min(1)
         .max(50)
         .optional()
-        .describe("Max sessions to return for `list_sessions` (default 10)."),
+        .describe(
+          "Max items per page (default 15 for list/search, 30 for inspect; max 50)."
+        ),
+      cursor: z
+        .string()
+        .optional()
+        .describe("Opaque pagination cursor returned by a previous `list` or `search` call."),
+      max_bytes: z
+        .number()
+        .int()
+        .min(1500)
+        .max(32000)
+        .optional()
+        .describe(
+          "Inline byte budget for `read_turns` (default 7500; spills complete turns to `overflow_file` if larger)."
+        ),
+    },
+    { readOnlyHint: true },
+    async (args) => {
+      try {
+        const result = await orchestrator.handleSessionQuery({
+          action: args.action,
+          conversationId: args.conversation_id,
+          sourceHarness: args.source_harness,
+          query: args.query,
+          repoPath: args.repo_path,
+          includeArchived: args.include_archived,
+          queryIndex: args.query_index,
+          startTurn: args.start_turn,
+          endTurn: args.end_turn,
+          includeTools: args.include_tools,
+          limit: args.limit,
+          cursor: args.cursor,
+          maxBytes: args.max_bytes,
+        });
+        return jsonToolResult(result);
+      } catch (err) {
+        return jsonToolResult(
+          { error: err instanceof Error ? err.message : String(err) },
+          true
+        );
+      }
+    }
+  );
+
+  // 8. session_fork — Powers `/xfork` across Antigravity (agy), Claude Code, Codex, Pi, T3 Code, and cross-acp workers
+  server.tool(
+    "session_fork",
+    "Build a budgeted cross-harness Context Handoff from any local session in Antigravity (agy), Claude Code, Codex (active & archived), Pi, T3 Code (t3), or cross-acp workers, optionally truncated at a positive or negative query_index (-1 = after last query, -2 = second-to-last, 3 = after 3rd query). Use `session_query` to list, search, inspect, or read turns.",
+    {
+      conversation_id: z
+        .string()
+        .min(1)
+        .describe(
+          "Source conversation/session ID, `<harness>:<id>`, T3 thread_id / nativeId, unambiguous prefix, or direct `.jsonl` transcript path."
+        ),
+      source_harness: SourceHarnessSchema.optional()
+        .default("auto")
+        .describe(
+          "Source harness hint ('auto' searches agy, claude, codex, pi, t3, cross-acp)."
+        ),
+      query_index: z
+        .number()
+        .int()
+        .optional()
+        .describe(
+          "1-based query boundary: -1 (default) = after last query, -2 = after second-to-last query, 3 = after 3rd query (later turns are excluded)."
+        ),
       max_tokens: z
         .number()
         .int()
@@ -363,12 +660,9 @@ export function createCrossAcpMcpServer(orchestrator: Orchestrator): McpServer {
     async (args) => {
       try {
         const result = orchestrator.handleSessionFork({
-          action: args.action,
           conversationId: args.conversation_id,
           sourceHarness: args.source_harness,
           queryIndex: args.query_index,
-          repoPath: args.repo_path,
-          limit: args.limit,
           maxTokens: args.max_tokens,
         });
         return jsonToolResult(result);
@@ -381,18 +675,16 @@ export function createCrossAcpMcpServer(orchestrator: Orchestrator): McpServer {
     }
   );
 
-  // Register MCP Prompt `t3-fork` for T3 Code session forking
-  // (We intentionally omit a generic `fork` MCP prompt because Claude Code, Codex, and Pi
-  // natively provide `/fork`; AGY receives `/fork` via its plugin bundle.)
+  // Register unified MCP Prompt `xfork` for cross-harness session forking (no conflict with built-in `/fork`)
   server.prompt(
-    "t3-fork",
-    "Fork context from an existing T3 Code thread (AGY ACP, Codex, Claude, Devin, etc.) into the current session, optionally truncated at a specific query index.",
+    "xfork",
+    "Cross-harness fork: continue any local Antigravity (agy), Claude Code, Codex, Pi, T3 Code, or cross-acp session inside the current harness, optionally truncated at a specific query index.",
     {
       args: z
         .string()
         .optional()
         .describe(
-          "Optional `<t3_thread_id|native_id|transcript_path> [query_index|?] [follow-up instructions]`."
+          "Optional `[<id|harness:id|path> [query_index|?] [follow-up instructions]]` or `search <keyword>`."
         ),
     },
     async ({ args }) => {
@@ -403,7 +695,7 @@ export function createCrossAcpMcpServer(orchestrator: Orchestrator): McpServer {
             role: "user",
             content: {
               type: "text",
-              text: buildT3ForkPromptInstruction(raw),
+              text: buildXforkPromptInstruction(raw),
             },
           },
         ],
@@ -414,18 +706,18 @@ export function createCrossAcpMcpServer(orchestrator: Orchestrator): McpServer {
   return server;
 }
 
-function buildT3ForkPromptInstruction(rawArgs: string): string {
+function buildXforkPromptInstruction(rawArgs: string): string {
   return [
-    `Execute the /t3-fork workflow using the \`session_fork\` MCP tool from \`cross-acp\` with \`source_harness: "t3"\`.`,
+    `Execute the /xfork cross-harness session fork workflow using the \`session_query\` and \`session_fork\` MCP tools from \`cross-acp\`.`,
     rawArgs
       ? `User arguments: \`${rawArgs}\``
-      : `No thread_id was provided — call \`session_fork\` with \`action: "list_sessions"\` and \`source_harness: "t3"\` (passing current workspace \`repo_path\`), ask the user which T3 Code thread to fork, then call \`session_fork\` with \`action: "fork"\` and \`source_harness: "t3"\`.`,
+      : `No session ID was provided — call \`session_query\` with \`action: "list"\` and the current workspace as \`repo_path\` (if that returns 0 sessions or the user wants sessions from another repo, retry \`action: "list"\` without \`repo_path\`), ask the user which session to fork, then call \`session_fork\`.`,
     `Argument rules:`,
-    `1. Parse \`[thread_id_or_native_id_or_path] [query_index | ?] [follow-up instructions...]\`.`,
-    `2. Always pass \`source_harness: "t3"\` (unless a direct \`.jsonl\` file path is given, in which case \`source_harness: "t3"\` or \`"auto"\` both work).`,
-    `3. If the second token is \`?\`, call \`session_fork(action="list_queries", conversation_id=..., source_harness="t3")\`, let the user choose a query number, then fork at that \`query_index\`.`,
-    `4. If the second token is a non-zero integer (e.g. \`3\`, \`-1\`, \`-2\`), pass it as \`query_index\` (\`-1\` = last query, \`-2\` = second-to-last, \`3\` = 3rd query); treat remaining text as follow-up instructions. Otherwise default \`query_index\` to \`-1\` and treat everything after the ID as follow-up instructions.`,
-    `5. When \`session_fork(action="fork")\` returns \`has_more_in_file: true\`, immediately read \`handoff_file\` once to absorb the complete lossless context.`,
-    `6. If follow-up instructions were given, proceed directly with that task using the forked context. Otherwise briefly confirm the forked T3 thread title, retained query boundary, and modified files in 3-5 lines and wait for the user's next prompt.`,
+    `1. If the arguments start with \`search <keyword>\` (or \`? <keyword>\`), call \`session_query(action="search", query=<keyword>)\` (omit \`repo_path\` so it searches across all workspaces unless the user explicitly scopes it), show matching sessions with snippets, let the user pick one, then call \`session_fork\`.`,
+    `2. Otherwise parse \`<id_or_path> [query_index | ?] [follow-up instructions...]\`. \`<id_or_path>\` accepts any bare session/thread ID, unambiguous prefix, \`<harness>:<id>\` (\`agy:\`, \`claude:\`, \`codex:\`, \`pi:\`, \`t3:\`, \`cross-acp:\`), T3 \`nativeId\`, or direct \`.jsonl\` path — pass \`source_harness: "auto"\` unless an explicit harness prefix was given.`,
+    `3. If the second token is \`?\`, call \`session_query(action="inspect", conversation_id=...)\`, show numbered turns (\`#1..#N\` / \`-N..-1\`) so the user can pick a fork boundary, then call \`session_fork\` at that \`query_index\`.`,
+    `4. If the second token is a non-zero integer (e.g. \`3\`, \`-1\`, \`-2\`), pass it as \`query_index\` (\`-1\` = after last query, \`-2\` = after second-to-last, \`3\` = after 3rd query; later turns are excluded) and treat remaining text as follow-up instructions. Otherwise default \`query_index\` to \`-1\` and treat everything after the ID as follow-up instructions.`,
+    `5. When \`session_fork\` returns \`has_more_in_file: true\`, immediately read \`handoff_file\` once to absorb the complete lossless context.`,
+    `6. Treat the handoff strictly as prior conversation context (do not redo completed work). If follow-up instructions were given, proceed directly with that task; otherwise briefly confirm the forked session source/title, retained query boundary (\`#1..#<resolved_query_index>\`), and modified files in 3–5 concise lines and wait for the user's next message.`,
   ].join("\n");
 }

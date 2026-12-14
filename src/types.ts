@@ -22,6 +22,36 @@ export type WorkerStatus =
   | "failed"
   | "stopped";
 
+export type NotificationEventKind =
+  | "idle"
+  | "completed"
+  | "failed"
+  | "waiting_input"
+  | "paused";
+
+export interface WorkerNotificationRecord {
+  id: number;
+  agentId: string;
+  repoPath: string;
+  groupId?: string;
+  provider: ProviderName;
+  role: string;
+  eventKind: NotificationEventKind;
+  status: WorkerStatus;
+  branch?: string;
+  summary?: string;
+  error?: string;
+  pendingRequests: PendingRequestRecord[];
+  createdAt: string;
+  ackedAt?: string;
+}
+
+export type WaitWorkersReason =
+  | "waiting_input"
+  | "completed"
+  | "timeout"
+  | "running";
+
 export type PendingRequestKind = "permission" | "question";
 
 export type PendingRequestStatus =

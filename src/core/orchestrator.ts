@@ -15,6 +15,7 @@ import {
 import type {
   DaemonConfig,
   ForkStrategy,
+  NotificationEventKind,
   PendingRequestRecord,
   PermissionDecision,
   PermissionPreset,
@@ -22,17 +23,23 @@ import type {
   SessionSourceKind,
   SpawnBatchInput,
   SpawnTaskResult,
+  WaitWorkersReason,
+  WorkerNotificationRecord,
   WorkerRecord,
   WorkerStatus,
   WorkspaceMode,
 } from "../types.js";
-import {
-  buildForkHandoff,
-  listSessionQueries,
-  readSessionTurn,
-} from "./context-handoff.js";
+import { buildForkHandoff } from "./context-handoff.js";
 import { extractPermissionContext, PolicyGate } from "./policy-gate.js";
-import { Store, type ListWorkersFilter } from "./store.js";
+import {
+  SessionQueryService,
+  type SessionQueryInput,
+} from "./session-query.js";
+import {
+  Store,
+  type DrainNotificationsFilter,
+  type ListWorkersFilter,
+} from "./store.js";
 import { TranscriptReader } from "./transcript-reader.js";
 import { WorktreeManager } from "./worktree.js";
 
@@ -68,13 +75,16 @@ interface WaiterEntry {
 }
 
 export interface WaitWorkersInput {
-  agentIds: string[];
+  agentIds?: string[];
+  groupId?: string;
+  repoPath?: string;
   mode?: "any" | "all";
   timeoutSec?: number;
+  ackNotifications?: boolean;
 }
 
 export interface WaitWorkersResult {
-  reason: "waiting_input" | "completed" | "timeout";
+  reason: WaitWorkersReason;
   workers: Array<{
     agent_id: string;
     provider: string;
@@ -85,6 +95,13 @@ export interface WaitWorkersResult {
     last_error?: string;
     pending_requests: PendingRequestRecord[];
   }>;
+}
+
+export interface BindSessionWorkersInput {
+  sessionId: string;
+  harness: string;
+  agentIds: string[];
+  repoPath: string;
 }
 
 export interface ReplyWorkerInput {
@@ -110,12 +127,9 @@ export interface StopWorkersInput {
 }
 
 export interface SessionForkToolInput {
-  action?: "fork" | "list_queries" | "list_sessions" | "read_turn";
-  conversationId?: string;
+  conversationId: string;
   sourceHarness?: "auto" | SessionSourceKind;
   queryIndex?: number;
-  repoPath?: string;
-  limit?: number;
   maxTokens?: number;
 }
 
@@ -139,6 +153,7 @@ export class Orchestrator {
   readonly worktreeManager: WorktreeManager;
   readonly policyGate: PolicyGate;
   readonly transcriptReader: TranscriptReader;
+  readonly sessionQueryService: SessionQueryService;
 
   private readonly driverFactory: DriverFactory;
   private readonly skipBinaryPrecheck: boolean;
@@ -147,6 +162,9 @@ export class Orchestrator {
   private readonly pendingPermissions = new Map<string, PendingPermissionDeferred>();
   private readonly waiters = new Set<WaiterEntry>();
   private readonly activeTurns = new Set<string>();
+  private readonly notificationListeners = new Set<
+    (notification: WorkerNotificationRecord) => void
+  >();
 
   constructor(options: OrchestratorOptions) {
     this.paths = options.paths;
@@ -160,6 +178,10 @@ export class Orchestrator {
       homeDir: options.userHomeDir,
       env: options.env,
     });
+    this.sessionQueryService = new SessionQueryService({
+      reader: this.transcriptReader,
+      handoffDir: options.handoffDir,
+    });
     this.driverFactory = options.driverFactory ?? createDefaultDriver;
     this.skipBinaryPrecheck = options.skipBinaryPrecheck ?? false;
     this.handoffDir = options.handoffDir;
@@ -167,50 +189,23 @@ export class Orchestrator {
     this.store.markOrphanedWorkersOnStartup();
   }
 
+  async handleSessionQuery(
+    input: SessionQueryInput
+  ): Promise<Record<string, unknown>> {
+    return this.sessionQueryService.execute(input);
+  }
+
   handleSessionFork(input: SessionForkToolInput): Record<string, unknown> {
-    const action = input.action ?? (input.conversationId ? "fork" : "list_sessions");
-    const sourceHarness = input.sourceHarness ?? "auto";
-
-    if (action === "list_sessions") {
-      const sessions = this.transcriptReader.listRecentSessions({
-        sourceHarness,
-        repoPath: input.repoPath,
-        limit: input.limit ?? 10,
-      });
-      return {
-        action: "list_sessions",
-        count: sessions.length,
-        sessions,
-      };
-    }
-
     if (!input.conversationId || !input.conversationId.trim()) {
       throw new Error(
-        `conversation_id is required for action="${action}". Omit conversation_id or use action="list_sessions" to list recent conversations.`
+        `conversation_id is required for session_fork. Call session_query with action="list" or action="search" to discover sessions first.`
       );
     }
 
     const session = this.transcriptReader.readSession(
       input.conversationId,
-      sourceHarness
+      input.sourceHarness ?? "auto"
     );
-
-    if (action === "list_queries") {
-      return {
-        action: "list_queries",
-        ...listSessionQueries(session),
-      };
-    }
-
-    if (action === "read_turn") {
-      if (input.queryIndex === undefined) {
-        throw new Error(`query_index is required for action="read_turn".`);
-      }
-      return {
-        action: "read_turn",
-        ...readSessionTurn(session, input.queryIndex),
-      };
-    }
 
     const handoff = buildForkHandoff(session, {
       queryIndex: input.queryIndex,
@@ -228,6 +223,68 @@ export class Orchestrator {
 
   doctor(): ProviderCheckResult[] {
     return checkAllProviders(this.config);
+  }
+
+  onNotification(
+    listener: (notification: WorkerNotificationRecord) => void
+  ): () => void {
+    this.notificationListeners.add(listener);
+    return () => {
+      this.notificationListeners.delete(listener);
+    };
+  }
+
+  bindSessionWorkers(input: BindSessionWorkersInput): { bound: number } {
+    const bound = this.store.bindSessionWorkers(
+      input.sessionId,
+      input.harness,
+      input.agentIds,
+      input.repoPath
+    );
+    return { bound };
+  }
+
+  drainNotifications(
+    filter: DrainNotificationsFilter = {}
+  ): WorkerNotificationRecord[] {
+    return this.store.drainNotifications(filter);
+  }
+
+  private emitNotification(
+    worker: WorkerRecord,
+    eventKind: NotificationEventKind,
+    extra: {
+      summary?: string;
+      error?: string;
+      pendingRequests?: PendingRequestRecord[];
+    } = {}
+  ): WorkerNotificationRecord {
+    const rawSummary = extra.summary?.trim();
+    const summary =
+      rawSummary && rawSummary.length > 1200
+        ? `${rawSummary.slice(0, 1197)}...`
+        : rawSummary;
+    const notification = this.store.createNotification({
+      agentId: worker.agentId,
+      repoPath: worker.repoPath,
+      groupId: worker.groupId,
+      provider: worker.provider,
+      role: worker.role,
+      eventKind,
+      status: worker.status,
+      branch: worker.branch,
+      summary,
+      error: extra.error,
+      pendingRequests: extra.pendingRequests,
+    });
+    for (const listener of Array.from(this.notificationListeners)) {
+      try {
+        listener(notification);
+      } catch {
+        // Never allow a notification subscriber to disrupt worker orchestration
+      }
+    }
+    return notification;
   }
 
   async spawnBatch(input: SpawnBatchInput): Promise<SpawnTaskResult[]> {
@@ -494,26 +551,36 @@ export class Orchestrator {
             createdAt: new Date().toISOString(),
           };
           this.store.createPendingRequest(req);
-          this.store.updateWorker(agentId, {
-            status: "waiting_input",
-            lastMessage: assistantText,
-          });
+          const updated =
+            this.store.updateWorker(agentId, {
+              status: "waiting_input",
+              lastMessage: assistantText,
+            }) ?? { ...current, status: "waiting_input" as const, lastMessage: assistantText };
           this.store.appendEvent({
             ts: new Date().toISOString(),
             agentId,
             type: "status_changed",
             data: { status: "waiting_input", reason: "worker_blocked", requestId },
           });
-        } else {
-          this.store.updateWorker(agentId, {
-            status: "idle",
-            lastMessage: assistantText || current.lastMessage,
+          this.emitNotification(updated, "waiting_input", {
+            summary: assistantText,
+            pendingRequests: [req],
           });
+        } else {
+          const finalMessage = assistantText || current.lastMessage;
+          const updated =
+            this.store.updateWorker(agentId, {
+              status: "idle",
+              lastMessage: finalMessage,
+            }) ?? { ...current, status: "idle" as const, lastMessage: finalMessage };
           this.store.appendEvent({
             ts: new Date().toISOString(),
             agentId,
             type: "status_changed",
             data: { status: "idle" },
+          });
+          this.emitNotification(updated, "idle", {
+            summary: finalMessage,
           });
         }
         this.notifyWaiters(agentId);
@@ -525,16 +592,18 @@ export class Orchestrator {
           return;
         }
         const msg = err instanceof Error ? err.message : String(err);
-        this.store.updateWorker(agentId, {
-          status: "failed",
-          lastError: msg,
-        });
+        const updated =
+          this.store.updateWorker(agentId, {
+            status: "failed",
+            lastError: msg,
+          }) ?? { ...current, status: "failed" as const, lastError: msg };
         this.store.appendEvent({
           ts: new Date().toISOString(),
           agentId,
           type: "error",
           data: { message: msg },
         });
+        this.emitNotification(updated, "failed", { error: msg });
         this.notifyWaiters(agentId);
       });
   }
@@ -618,12 +687,20 @@ export class Orchestrator {
       createdAt: new Date().toISOString(),
     };
     this.store.createPendingRequest(record);
-    this.store.updateWorker(agentId, { status: "waiting_input" });
+    const updatedWaiting =
+      this.store.updateWorker(agentId, { status: "waiting_input" }) ?? {
+        ...worker,
+        status: "waiting_input" as const,
+      };
     this.store.appendEvent({
       ts: new Date().toISOString(),
       agentId,
       type: "status_changed",
       data: { status: "waiting_input", requestId, reason: evalResult.reason },
+    });
+    this.emitNotification(updatedWaiting, "waiting_input", {
+      summary: `${title}${ctx.command ? `: ${ctx.command}` : ""}`,
+      pendingRequests: [record],
     });
     this.notifyWaiters(agentId);
 
@@ -638,9 +715,10 @@ export class Orchestrator {
           "deny",
           `Timed out after ${this.config.permissionTimeoutSec}s waiting for Master Agent`
         );
-        this.store.updateWorker(agentId, {
+        const timeoutErr = `Permission request ${requestId} timed out after ${this.config.permissionTimeoutSec}s`;
+        const updatedPaused = this.store.updateWorker(agentId, {
           status: "paused",
-          lastError: `Permission request ${requestId} timed out after ${this.config.permissionTimeoutSec}s`,
+          lastError: timeoutErr,
         });
         this.store.appendEvent({
           ts: new Date().toISOString(),
@@ -652,6 +730,9 @@ export class Orchestrator {
             resolvedBy: "timeout_safeguard",
           },
         });
+        if (updatedPaused) {
+          this.emitNotification(updatedPaused, "paused", { error: timeoutErr });
+        }
         this.notifyWaiters(agentId);
         resolve({ decision: "deny", reason: "Master approval timed out" });
       }, timeoutMs);
@@ -690,22 +771,49 @@ export class Orchestrator {
     }
 
     if (code === 0) {
-      this.store.updateWorker(agentId, { status: "completed" });
+      const wasAlreadyIdle =
+        current.status === "idle" || current.status === "completed";
+      const updated =
+        this.store.updateWorker(agentId, { status: "completed" }) ?? {
+          ...current,
+          status: "completed" as const,
+        };
+      if (!wasAlreadyIdle) {
+        this.emitNotification(updated, "completed", {
+          summary: updated.lastMessage,
+        });
+      }
     } else if (current.status !== "failed") {
-      this.store.updateWorker(agentId, {
-        status: "failed",
-        lastError:
-          stderrTail ||
-          `ACP process exited unexpectedly (code=${String(code)}, signal=${String(signal)})`,
-      });
+      const errMsg =
+        stderrTail ||
+        `ACP process exited unexpectedly (code=${String(code)}, signal=${String(signal)})`;
+      const updated =
+        this.store.updateWorker(agentId, {
+          status: "failed",
+          lastError: errMsg,
+        }) ?? { ...current, status: "failed" as const, lastError: errMsg };
+      this.emitNotification(updated, "failed", { error: errMsg });
     }
     this.notifyWaiters(agentId);
   }
 
   async waitForWorkers(input: WaitWorkersInput): Promise<WaitWorkersResult> {
     const mode = input.mode ?? "any";
-    const timeoutSec = Math.min(Math.max(input.timeoutSec ?? 120, 1), 300);
-    const agentIds = Array.from(new Set(input.agentIds));
+    const timeoutSec = Math.min(Math.max(input.timeoutSec ?? 120, 0), 300);
+    const shouldAck = input.ackNotifications ?? true;
+
+    let agentIds = Array.from(new Set(input.agentIds ?? [])).filter(Boolean);
+    if (agentIds.length === 0 && (input.groupId || input.repoPath)) {
+      const scoped = this.store.listWorkers({
+        groupId: input.groupId,
+        repoPath: input.repoPath ? path.resolve(input.repoPath) : undefined,
+      });
+      agentIds = scoped.map((w) => w.agentId);
+    }
+
+    if (agentIds.length === 0) {
+      return { reason: "completed", workers: [] };
+    }
 
     const evaluate = (): "waiting_input" | "completed" | null => {
       const records = agentIds
@@ -733,9 +841,28 @@ export class Orchestrator {
       return null;
     };
 
+    const finalize = (reason: WaitWorkersReason): WaitWorkersResult => {
+      const result = this.buildWaitResult(reason, agentIds);
+      if (shouldAck && (reason === "waiting_input" || reason === "completed")) {
+        const observedIds = result.workers
+          .filter(
+            (w) =>
+              w.status === "waiting_input" || SETTLED_STATUSES.has(w.status)
+          )
+          .map((w) => w.agent_id);
+        this.store.ackNotificationsForAgents(observedIds);
+      }
+      return result;
+    };
+
     const immediate = evaluate();
     if (immediate) {
-      return this.buildWaitResult(immediate, agentIds);
+      return finalize(immediate);
+    }
+
+    // timeout_sec === 0 acts as a non-blocking instant batch status check
+    if (timeoutSec === 0) {
+      return finalize("running");
     }
 
     return new Promise<WaitWorkersResult>((resolve) => {
@@ -750,7 +877,7 @@ export class Orchestrator {
           settled = true;
           clearTimeout(timer);
           this.waiters.delete(entry);
-          resolve(this.buildWaitResult(reason, agentIds));
+          resolve(finalize(reason));
         },
       };
 
@@ -758,7 +885,7 @@ export class Orchestrator {
         if (settled) return;
         settled = true;
         this.waiters.delete(entry);
-        resolve(this.buildWaitResult("timeout", agentIds));
+        resolve(finalize("timeout"));
       }, timeoutSec * 1000);
 
       this.waiters.add(entry);
@@ -766,7 +893,7 @@ export class Orchestrator {
   }
 
   private buildWaitResult(
-    reason: "waiting_input" | "completed" | "timeout",
+    reason: WaitWorkersReason,
     agentIds: string[]
   ): WaitWorkersResult {
     const workers = agentIds.map((id) => {
@@ -861,6 +988,7 @@ export class Orchestrator {
 
       // If Master also provided a follow-up correction message along with deny, wait or queue?
       // For now, keep approval atomic; Master can send follow-up once turn settles.
+      this.store.ackNotificationsForAgents([worker.agentId], ["waiting_input"]);
       this.notifyWaiters(worker.agentId);
       return {
         agent_id: worker.agentId,
@@ -909,6 +1037,7 @@ export class Orchestrator {
         status: "running",
         lastError: undefined,
       });
+      this.store.ackNotificationsForAgents([worker.agentId]);
       this.notifyWaiters(worker.agentId);
       this.runTurnAsync(worker.agentId, driver, input.message);
 
@@ -974,6 +1103,14 @@ export class Orchestrator {
     }
 
     if (input.view === "summary") {
+      if (SETTLED_STATUSES.has(worker.status)) {
+        this.store.ackNotificationsForAgents([worker.agentId], [
+          "idle",
+          "completed",
+          "failed",
+          "paused",
+        ]);
+      }
       return {
         agent_id: worker.agentId,
         group_id: worker.groupId,
@@ -1093,6 +1230,7 @@ export class Orchestrator {
         type: "status_changed",
         data: { status: "stopped", removedWorktree, deletedBranch },
       });
+      this.store.ackNotificationsForAgents([agentId]);
       this.notifyWaiters(agentId);
 
       results.push({

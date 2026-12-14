@@ -389,7 +389,7 @@ function renderBudgetedHandoff(input: {
 
   if (omittedTurns.length > 0) {
     const digestHeader = `## Omitted Middle Turns Summary (${omittedTurns.length} ${omittedTurns.length === 1 ? "turn" : "turns"} condensed)`;
-    const digestFooter = `> Need full text of an omitted turn? Call \`session_fork\` with \`action: "read_turn"\`, \`conversation_id: "${session.conversationId}"\`, and \`query_index: <turn_number>\`.`;
+    const digestFooter = `> Need full text of an omitted turn? Call \`session_query\` with \`action: "read_turns"\`, \`conversation_id: "${session.conversationId}"\`, and \`query_index: <turn_number>\`.`;
     let digestBudget =
       byteBudget -
       preambleBytes -

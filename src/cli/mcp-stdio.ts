@@ -69,6 +69,13 @@ export async function ensureDaemonRunning(
 /**
  * Thin Stdio-to-Streamable-HTTP bridge so stdio-only MCP hosts can connect
  * transparently to the persistent cross-acp daemon.
+ *
+ * - Serializes initial handshake (`initialize`) until `mcp-session-id` is assigned,
+ *   then dispatches subsequent JSON-RPC requests concurrently (so long `swarm_wait`
+ *   calls never head-of-line block `swarm_list` or `tasks/get`).
+ * - Opens a background `GET /mcp` SSE stream once the session is active so
+ *   server-initiated notifications (e.g., MCP Tasks status or Claude Code Channels)
+ *   stream straight back to `stdout`.
  */
 export async function runMcpStdioBridge(cliEntryPath: string): Promise<void> {
   const paths = getAppPaths();
@@ -76,89 +83,154 @@ export async function runMcpStdioBridge(cliEntryPath: string): Promise<void> {
   const mcpUrl = `${baseUrl}/mcp`;
 
   let sessionId: string | undefined;
+  let sseStarted = false;
+  const sseAbort = new AbortController();
+
+  const writeStdoutLine = (line: string): void => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    process.stdout.write(`${trimmed}\n`);
+  };
+
+  const startStandaloneSse = (sid: string): void => {
+    if (sseStarted) return;
+    sseStarted = true;
+
+    void (async () => {
+      try {
+        const res = await fetch(mcpUrl, {
+          method: "GET",
+          headers: {
+            accept: "text/event-stream",
+            authorization: `Bearer ${authToken}`,
+            "mcp-session-id": sid,
+          },
+          signal: sseAbort.signal,
+        });
+        if (!res.ok || !res.body) return;
+        const contentType = res.headers.get("content-type") ?? "";
+        if (!contentType.includes("text/event-stream")) return;
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
+          for (const rawLine of lines) {
+            const cleanLine = rawLine.replace(/\r$/, "");
+            if (cleanLine.startsWith("data:")) {
+              const data = cleanLine.slice(5).trim();
+              if (data) writeStdoutLine(data);
+            }
+          }
+        }
+      } catch {
+        // Ignore abort / disconnect errors on shutdown
+      }
+    })();
+  };
+
+  const forwardLine = async (trimmed: string): Promise<void> => {
+    try {
+      const headers: Record<string, string> = {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: `Bearer ${authToken}`,
+      };
+      if (sessionId) {
+        headers["mcp-session-id"] = sessionId;
+      }
+
+      const res = await fetch(mcpUrl, {
+        method: "POST",
+        headers,
+        body: trimmed,
+      });
+
+      const returnedSession = res.headers.get("mcp-session-id");
+      if (returnedSession) {
+        sessionId = returnedSession;
+        startStandaloneSse(returnedSession);
+      }
+
+      if (res.status === 202 || res.status === 204) {
+        return;
+      }
+
+      const contentType = res.headers.get("content-type") ?? "";
+      const text = await res.text();
+
+      if (!res.ok) {
+        try {
+          const parsed = JSON.parse(trimmed) as { id?: unknown };
+          if (parsed.id !== undefined) {
+            writeStdoutLine(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: parsed.id,
+                error: {
+                  code: -32000,
+                  message: `Daemon HTTP ${res.status}: ${text}`,
+                },
+              })
+            );
+          }
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
+      if (contentType.includes("text/event-stream")) {
+        for (const sseLine of text.split("\n")) {
+          if (sseLine.startsWith("data:")) {
+            const data = sseLine.slice(5).trim();
+            if (data) writeStdoutLine(data);
+          }
+        }
+      } else if (text.trim()) {
+        writeStdoutLine(text);
+      }
+    } catch (err) {
+      process.stderr.write(
+        `[cross-acp mcp-stdio] bridge error: ${err instanceof Error ? err.message : String(err)}\n`
+      );
+    }
+  };
 
   const rl = readline.createInterface({
     input: process.stdin,
     crlfDelay: Infinity,
   });
 
-  // Serialize inbound JSON-RPC messages in order
-  let queue = Promise.resolve();
+  // Serialize until sessionId is initialized; afterwards dispatch concurrently
+  let initChain: Promise<void> = Promise.resolve();
+  const inFlight = new Set<Promise<void>>();
 
   rl.on("line", (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
-    queue = queue.then(async () => {
-      try {
-        const headers: Record<string, string> = {
-          "content-type": "application/json",
-          accept: "application/json, text/event-stream",
-          authorization: `Bearer ${authToken}`,
-        };
-        if (sessionId) {
-          headers["mcp-session-id"] = sessionId;
-        }
 
-        const res = await fetch(mcpUrl, {
-          method: "POST",
-          headers,
-          body: trimmed,
-        });
-
-        const returnedSession = res.headers.get("mcp-session-id");
-        if (returnedSession) {
-          sessionId = returnedSession;
-        }
-
-        if (res.status === 202 || res.status === 204) {
-          return;
-        }
-
-        const contentType = res.headers.get("content-type") ?? "";
-        const text = await res.text();
-
-        if (!res.ok) {
-          // Emit JSON-RPC error if request had an id
-          try {
-            const parsed = JSON.parse(trimmed) as { id?: unknown };
-            if (parsed.id !== undefined) {
-              process.stdout.write(
-                `${JSON.stringify({
-                  jsonrpc: "2.0",
-                  id: parsed.id,
-                  error: { code: -32000, message: `Daemon HTTP ${res.status}: ${text}` },
-                })}\n`
-              );
-            }
-          } catch {
-            // ignore
-          }
-          return;
-        }
-
-        if (contentType.includes("text/event-stream")) {
-          for (const sseLine of text.split("\n")) {
-            if (sseLine.startsWith("data:")) {
-              const data = sseLine.slice(5).trim();
-              if (data) {
-                process.stdout.write(`${data}\n`);
-              }
-            }
-          }
-        } else if (text.trim()) {
-          process.stdout.write(`${text.trim()}\n`);
-        }
-      } catch (err) {
-        process.stderr.write(
-          `[cross-acp mcp-stdio] bridge error: ${err instanceof Error ? err.message : String(err)}\n`
-        );
-      }
-    });
+    if (!sessionId) {
+      initChain = initChain.then(() => forwardLine(trimmed));
+      inFlight.add(initChain);
+      void initChain.finally(() => inFlight.delete(initChain));
+    } else {
+      const task = initChain.then(() => forwardLine(trimmed));
+      inFlight.add(task);
+      void task.finally(() => inFlight.delete(task));
+    }
   });
 
   await new Promise<void>((resolve) => {
     rl.on("close", () => {
-      void queue.finally(async () => {
+      sseAbort.abort();
+      void Promise.allSettled(Array.from(inFlight)).finally(async () => {
         if (sessionId) {
           await fetch(mcpUrl, {
             method: "DELETE",

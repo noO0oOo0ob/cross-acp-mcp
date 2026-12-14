@@ -4,7 +4,7 @@
 
 **Cross-host multi-CLI swarm orchestration daemon and MCP server over the Agent Client Protocol (ACP).**
 
-Orchestrate `agy`, `devin`, `codex`, `claude`, `pi`, and any custom ACP-compatible CLI concurrently from any MCP-capable Master Agent (Antigravity IDE/App, Claude Code, Codex CLI, Pi, etc.) — with **cross-harness `/fork` session branching**, **zero API reverse-proxy**, **Git worktree isolation**, and **Master-Agent-in-the-loop** permission approvals.
+Orchestrate `agy`, `devin`, `codex`, `claude`, `pi`, and any custom ACP-compatible CLI concurrently from any MCP-capable Master Agent (Antigravity IDE/App, Claude Code, Codex CLI, Pi, etc.) — with **async-first Fail-Open hook notifications**, **cross-harness `session_query` & `/xfork` session hub**, **zero API reverse-proxy**, **Git worktree isolation**, and **Master-Agent-in-the-loop** permission approvals.
 
 > Looking for architecture internals and design rationale? See [DESIGN.md](./DESIGN.md).
 
@@ -18,8 +18,8 @@ Orchestrate `agy`, `devin`, `codex`, `claude`, `pi`, and any custom ACP-compatib
 - [2. How to Use](#2-how-to-use)
   - [2.1 Installation](#21-installation)
   - [2.2 Supported Providers & Prerequisites](#22-supported-providers--prerequisites)
-  - [2.3 Quick Setup (`cross-acp init`)](#23-quick-setup-cross-acp-init)
-  - [2.4 Using `/fork` (Cross-Harness Session Branching)](#24-using-fork-cross-harness-session-branching)
+  - [2.3 Quick Setup (`cross-acp init` & `uninit`)](#23-quick-setup-cross-acp-init--uninit)
+  - [2.4 Cross-Harness Session Query & `/xfork`](#24-cross-harness-session-query--xfork)
   - [2.5 Orchestrating Multi-CLI Swarms](#25-orchestrating-multi-cli-swarms)
   - [2.6 Daemon & Swarm CLI Commands](#26-daemon--swarm-cli-commands)
   - [2.7 Complete Feature Reference](#27-complete-feature-reference)
@@ -37,15 +37,15 @@ Orchestrate `agy`, `devin`, `codex`, `claude`, `pi`, and any custom ACP-compatib
 | :--- | :--- | :--- |
 | **Parallel Implementation** | Spawns multiple workers (`codex`, `claude`, `agy`, `devin`, `pi`) in isolated Git worktrees (`worktree` mode) to implement independent modules concurrently without file conflicts. | *"Split modules A and B, spawn `codex` and `claude` in separate worktrees via cross-acp, handle routine approvals, and summarize their diffs."* |
 | **Multi-Model Committee / Advisor** | Runs multiple CLIs in `read-only` mode on the same workspace to perform security audits, architecture reviews, or second-opinion debugging, then synthesizes consensus. | *"Run `codex` and `devin` in read-only mode via cross-acp to audit auth security and report consensus findings."* |
-| **Cross-Harness `/fork` & `/t3-fork`** | Imports a clean, token-budgeted context handoff from any local `agy`, `claude`, `codex`, `pi`, `t3` (T3 Code), or `cross-acp` conversation — sliced at any query boundary (`-1`, `-2`, `3`, or interactive `?`) — into your current session or a newly spawned worker (`fork_from`). | `/fork <conversation_id> -2 Try approach B` or `/t3-fork <thread_id>` |
+| **Cross-Harness Session Query & `/xfork`** | Search, inspect, and read turns across any local `agy`, `claude`, `codex` (active & archived), `pi`, `t3` (T3 Code), or `cross-acp` session via `session_query`, or fork any session into your current harness via `/xfork` — sliced at any query boundary (`-1`, `-2`, `3`, or interactive `?`) — or spawn a branched worker (`fork_from`). | `/xfork <session_id> -2 Try approach B` or *"Search my past codex and claude sessions for auth cache"* |
 | **Bring Your Own ACP CLI** | Registers any custom or wrapper ACP CLI in `~/.cross-acp/config.json` and exposes it automatically to `cross-acp doctor` and `swarm_spawn`. | *"Use my custom provider `my-agent` via cross-acp to inspect this module."* |
 | **Safe Autonomous Execution** | Intercepts every worker tool/command permission request through a local **Policy Gate** (Hard Redlines → `policy.json` → Permission Preset). High-risk actions pause the worker and wake the Master Agent via `swarm_wait` instead of blind execution or busy polling. | Automatic — Master Agent approves/denies via `swarm_reply`, or you intervene from the terminal via `cross-acp reply`. |
 
 ### Why Pure ACP?
 
 - **No API reverse-proxy**: Every worker reuses your official local CLI binary and existing login session.
-- **Zero-polling wakeups**: `swarm_wait` blocks until a worker needs approval (`waiting_input`) or finishes (`any` / `all`).
-- **Multi-host safe**: Run Antigravity IDE, `agy` CLI, Claude Code, Codex, and Pi simultaneously — all connect to the same local daemon with isolated MCP sessions.
+- **Async-first with zero busy polling**: `swarm_spawn` returns immediately so the Master Agent can continue independent work; Fail-Open lifecycle hooks automatically inject `<cross_acp_notification>` updates as workers finish or pause for approval, `swarm_wait(timeout_sec=0)` gives instant non-blocking batch snapshots, and blocking `swarm_wait` supports MCP Tasks (SEP-1686).
+- **Multi-host safe**: Run Antigravity IDE, `agy` CLI, Claude Code, Codex, and Pi simultaneously — all connect to the same local daemon with isolated MCP sessions and per-session notification bindings.
 
 ---
 
@@ -93,23 +93,35 @@ cross-acp doctor
 
 ---
 
-### 2.3 Quick Setup (`cross-acp init`)
+### 2.3 Quick Setup (`cross-acp init` & `uninit`)
 
 #### Option A: One-Command Setup (Recommended)
 
-Idempotently installs or updates MCP configuration, swarm orchestration skills, and harness-appropriate session fork commands (automatically skipping redundant `/fork` on harnesses that already provide `/fork` natively):
+Idempotently installs or updates MCP configuration, unified `/xfork` + swarm orchestration skills, auto-approve rules, and **Fail-Open async notification hooks** (enabled by default) across all harnesses, while automatically cleaning up any retired legacy `/fork` or `/t3-fork` artifacts previously written by `cross-acp`:
 
 ```bash
-cross-acp init agy      # Antigravity App/IDE + agy CLI (~/.gemini/config/plugins/cross-acp/: /fork, /t3-fork, swarm)
-cross-acp init claude   # Claude Code (~/.claude.json + ~/.claude/skills/{t3-fork,cross-acp-swarm})
-cross-acp init codex    # Codex (~/.codex/config.toml + ~/.codex/skills/{t3-fork,cross-acp-swarm})
-cross-acp init pi       # Pi (~/.pi/agent/mcp.json + prompts/t3-fork.md + skills/{t3-fork,cross-acp-swarm})
-cross-acp init all      # Configure all supported harnesses at once (also cleans up stale redundant /fork files)
+cross-acp init agy      # Antigravity App/IDE + agy CLI (~/.gemini/config/plugins/cross-acp/: MCP, hooks.json, /xfork, swarm)
+cross-acp init claude   # Claude Code (~/.claude.json + ~/.claude/settings.json hooks/allow + skills/{xfork,cross-acp-swarm})
+cross-acp init codex    # Codex (~/.codex/config.toml + ~/.codex/hooks.json + skills/{xfork,cross-acp-swarm})
+cross-acp init pi       # Pi (~/.pi/agent/mcp.json + prompts/xfork.md + skills/{xfork,cross-acp-swarm})
+cross-acp init all      # Configure all supported harnesses at once (also cleans retired /fork & /t3-fork files)
 ```
 
-Optional flags:
-- `--transport stdio|http` — choose MCP transport (`stdio` default, auto-starts daemon; `http` connects directly to `http://127.0.0.1:4789/mcp` with Bearer token).
+Optional flags for `init`:
+- `--transport stdio|http` — choose MCP transport (`stdio` default, auto-starts daemon with concurrent requests + SSE stream; `http` connects directly to `http://127.0.0.1:4789/mcp` with Bearer token).
+- `--no-hooks` — skip installing host lifecycle hooks (or remove previously installed cross-acp hooks).
+- `--no-auto-approve` — skip adding `cross-acp` MCP tools to host auto-approve allowlists.
 - `--no-start` — write config files without auto-starting the daemon.
+
+Clean surgical removal (`uninit` preserves all your own hooks, MCP servers, and settings):
+
+```bash
+cross-acp uninit all --hooks-only  # Remove only cross-acp lifecycle hooks; keep MCP & skills
+cross-acp uninit all               # Remove all cross-acp hooks, MCP configs, skills, and allowlists
+cross-acp uninit codex             # Clean a single harness
+```
+
+> **Fail-Open safety guarantee**: Every installed hook command checks that the `cross-acp` binary exists before running, uses a 300ms timeout without auto-starting the daemon, and always exits `0` with a silent no-op payload (`{}` for AGY, empty stdout for Codex/Claude) if `cross-acp` is stopped or uninstalled. Leftover hook entries will never block or break any host CLI.
 
 #### Option B: Manual MCP Host Configuration
 
@@ -153,61 +165,62 @@ For MCP hosts that only support stdio transports (multiple hosts still share the
 
 ---
 
-### 2.4 Using `/fork` (Cross-Harness Session Branching)
+### 2.4 Cross-Harness Session Query & `/xfork`
 
-#### Inside Antigravity (`/fork`)
+Because Antigravity, Claude Code, Codex, and Pi all ship their own built-in same-harness `/fork`, `cross-acp` provides a single conflict-free **`/xfork`** command plus the read-only **`session_query`** MCP tool to unify local sessions across **all 6 sources**: `agy`, `claude`, `codex` (including `archived_sessions/`), `pi`, `t3` (T3 Code `statev2.sqlite`), and `cross-acp` workers.
 
-Because Claude Code, Codex, and Pi already ship built-in `/fork` commands, `cross-acp init` only installs `/fork` for **Antigravity (`agy`)** (while installing `/t3-fork` everywhere and keeping the `session_fork` MCP tool available to all harnesses for cross-harness handoffs).
+#### Inside Any Harness (`/xfork`)
 
-Open a new Antigravity session and run:
-
-```text
-/fork                                              # Browse & pick from recent local sessions
-/fork 222d152f-5e32-4938-9443-5eb6b5d74b7b         # Fork after last query (-1 default)
-/fork 222d152f-5e32-4938-9443-5eb6b5d74b7b -2      # Fork after second-to-last query (drop last turn)
-/fork 222d152f-5e32-4938-9443-5eb6b5d74b7b 3       # Fork after 3rd query (exclude queries #4..#N)
-/fork 222d152f-5e32-4938-9443-5eb6b5d74b7b ?       # Interactive picker showing numbered queries #1..#N
-/fork 222d152f-5e32-4938-9443-5eb6b5d74b7b -2 Try approach B using in-memory cache
-```
-
-> **Cross-harness tip**: Conversation IDs are auto-detected across `agy`, `claude`, `codex`, `pi`, `t3`, and `cross-acp`. You can also disambiguate explicitly with a prefix such as `claude:<id>`, `codex:<id>`, `pi:<id>`, `agy:<id>`, `t3:<id>`, or `cross-acp:<id>`. When a handoff exceeds the inline MCP size limit, `session_fork` writes the full lossless context to `handoff_file` for the agent to read automatically.
-
-#### Forking T3 Code Threads (`/t3-fork`)
-
-T3 Code stores its threads in `~/.t3/userdata/statev2.sqlite` (and isolates `agy acp` sessions under `~/.t3/userdata/providers/antigravity/.../antigravity-acp/`), so they do not appear in Antigravity IDE's sidebar. Use `/t3-fork` to browse and import any T3 Code thread (AGY ACP, Codex, Claude, Devin, etc.) — including multi-run threads stitched across ACP restarts:
+Run `/xfork` inside Antigravity, Claude Code, Codex, or Pi to continue a session started in any other harness:
 
 ```text
-/t3-fork                                           # Browse & pick from recent T3 Code threads only
-/t3-fork 930a9623-6169-4882-9660-29c62bbf2aca      # Fork by T3 thread_id (or unambiguous prefix)
-/t3-fork 672723dd-02b2-487c-9737-badac6bbf083      # Fork by underlying AGY ACP nativeId (auto-resolves full T3 thread)
-/t3-fork 930a9623 ?                                # Interactive query picker (#1..#N)
-/t3-fork 930a9623 -2 Continue with approach B      # Fork after second-to-last query with follow-up instructions
+/xfork                                              # Browse & pick from recent sessions across all 6 harnesses
+/xfork search auth cache                            # Full-text search across all harnesses with visible-text snippets
+/xfork 222d152f-5e32-4938-9443-5eb6b5d74b7b         # Fork after last query (-1 default)
+/xfork 222d152f-5e32-4938-9443-5eb6b5d74b7b -2      # Fork after second-to-last query (drop last turn)
+/xfork 222d152f-5e32-4938-9443-5eb6b5d74b7b 3       # Fork after 3rd query (exclude queries #4..#N)
+/xfork 222d152f-5e32-4938-9443-5eb6b5d74b7b ?       # Inspect numbered turns (#1..#N / -N..-1) before forking
+/xfork codex:019dd6ba -2 Try approach B with cache  # Explicit source prefix + follow-up instructions
 ```
 
-> Override the T3 Code database location with `T3_STATE_DB` or `T3_DATA_DIR` if needed.
+> **Cross-harness resolution & tips**:
+> - Bare IDs, unambiguous prefixes, T3 `nativeId`, direct `.jsonl` paths, and explicit `<harness>:<id>` prefixes (`agy:`, `claude:`, `codex:`, `pi:`, `t3:`, `cross-acp:`) are all supported.
+> - When `session_query` receives `repo_path`, it applies a **strict workspace filter**; omit `repo_path` to list or search across all workspaces.
+> - When a handoff exceeds the inline MCP size limit (`7.5 KB`), `session_fork` writes the full lossless context to `handoff_file` for the agent to read automatically.
+> - Override the T3 Code database location with `T3_STATE_DB` or `T3_DATA_DIR` if needed.
 
-#### From the Terminal
+#### Querying Without Forking (`session_query`)
+
+Ask your agent directly in natural language (e.g., *"Search my previous Codex and Claude sessions for the rate-limiter decision"* or *"Read turn #3 of session `222d152f`"*). `session_query` uses a Codex-inspired 4-level progressive funnel:
+1. `list` — lightweight metadata + cursor pagination across all 6 harnesses
+2. `search` — fast two-stage full-text search (`rg` + streaming fallback for JSONL, native SQLite for T3) returning verified visible-text snippets, or intra-session occurrence search when `conversation_id` is passed
+3. `inspect` — session metadata, modified files, and numbered turn index (`#1..#N` / `-N..-1`)
+4. `read_turns` — budgeted full turn content with lossless `overflow_file` spill when large
+
+#### From the Terminal (`cross-acp session`)
 
 ```bash
-cross-acp fork                                     # List recent local conversations
-cross-acp fork --source t3 --list                  # List recent T3 Code threads
-cross-acp fork <conversation_id> ?                 # List numbered queries (#1..#N / -N..-1)
-cross-acp fork <conversation_id> -2 --print        # Export budgeted Context Handoff markdown
-cross-acp fork <conversation_id> 3 \
-  --provider codex \
-  --prompt "Implement option B"                    # Spawn an isolated worker forked from query #3
+cross-acp session list [--harness <src>] [--repo <dir>] [--archived]
+cross-acp session search "<keyword>" [--id <session_id>] [--harness <src>] [--repo <dir>]
+cross-acp session inspect <session_id> [--start <n>] [--limit <n>]
+cross-acp session read <session_id> [turn|start..end] [--max-bytes <n>]
+cross-acp session handoff <session_id> [-2] [--print]
 ```
 
 ---
 
 ### 2.5 Orchestrating Multi-CLI Swarms
 
-Once initialized, simply instruct your Master Agent in natural language — the installed `cross-acp-swarm` skill teaches it to orchestrate workers automatically:
+Once initialized, simply instruct your Master Agent in natural language — the installed `cross-acp-swarm` skill and Fail-Open lifecycle hooks coordinate an async-first workflow automatically:
 
-1. **Spawn**: Calls `swarm_spawn` with one or more tasks (optionally setting `workspace: "worktree"`, `permission`, `model`, and `fork_from`).
-2. **Wait**: Calls `swarm_wait` (`mode: "any"` or `"all"`) to sleep with zero polling until a worker needs approval or finishes.
-3. **Approve / Guide**: If a worker pauses at `waiting_input`, the Master Agent inspects the request and calls `swarm_reply` (`allow_once` / `allow_always` / `deny` / `message`).
-4. **Inspect & Cleanup**: Calls `swarm_inspect` (`summary` / `logs` / `diff`) to review outputs and `swarm_stop` (with optional `cleanup_worktree` / `delete_branch`) when done.
+1. **Async Spawn**: Calls `swarm_spawn` with one or more tasks (optionally setting `workspace: "worktree"`, `permission`, `model`, and `fork_from`) and returns immediately while workers run in the background daemon.
+2. **Work in Parallel + Auto Notifications**: The Master Agent can immediately continue independent work. When a worker finishes or enters `waiting_input`, the daemon's **Notification Mailbox** delivers a concise `<cross_acp_notification>` block automatically via host hooks:
+   - **Antigravity (`agy`)**: `PreInvocation` injects unread updates before the next model step; `Stop` catches unread completions before turn end (never blocking on still-running workers).
+   - **Codex & Claude Code**: `PostToolUse` (`async: true`) binds `session_id -> agent_ids` and waits in the background without blocking, injecting unread completions automatically (deduplicated against manual `swarm_wait`), backed by `Stop` and `UserPromptSubmit`.
+3. **Instant Check or Converge**: Call `swarm_wait(agent_ids=[...], timeout_sec=0)` (or `swarm_list(group_id=...)`) for an instant non-blocking batch snapshot, or call blocking `swarm_wait(mode="any" | "all")` when the current deliverable requires waiting for remaining workers.
+4. **Approve / Inspect / Cleanup**: Reply to `waiting_input` via `swarm_reply`, inspect results progressively with `swarm_inspect` (`summary` / `logs` / `diff`), and clean up with `swarm_stop` (`cleanup_worktree` / `delete_branch`).
+
+> **Protocol-level async (Layer 3)**: `swarm_wait` also supports **MCP Tasks (SEP-1686)** (`taskSupport: "optional"`) for compatible clients, and `cross-acp mcp-stdio` maintains a concurrent request pipeline + background `GET /mcp` SSE stream. Set `CROSS_ACP_CLAUDE_CHANNEL=1` on the daemon if you want opt-in `notifications/claude/channel` push events for Claude Code Channels.
 
 ---
 
@@ -232,6 +245,8 @@ cross-acp uninstall
 ```bash
 cross-acp doctor                                   # Verify daemon and all built-in/custom ACP providers
 cross-acp ls [--all] [--repo <dir>] [--group <id>] # List active or historical workers
+cross-acp wait [agent_id...] [--group <id>] [--repo <dir>] [--mode any|all] [--timeout <0..300>]
+                                                   # Wait for workers or pass --timeout 0 for instant JSON check
 cross-acp logs <agent_id> [-f] [--tail 50]         # Stream structured ACP event logs for a worker
 cross-acp diff <agent_id> [--patch]                # Inspect git status, diff stat, and optional patch
 cross-acp reply <agent_id> --allow | --allow-always | --deny [--reason "..."] [--request <id>] | --message "..."
@@ -247,13 +262,14 @@ cross-acp kill <agent_id...> [--cleanup] [--delete-branch]
 | Tool / Prompt | Purpose | Key Parameters |
 | :--- | :--- | :--- |
 | **`swarm_spawn`** | Spawn 1+ ACP workers concurrently with worktree isolation, permission presets, and optional session forking. | `repo_path`, `group_id?`, `tasks[]` (`provider`, `role`, `prompt`, `model?`, `workspace?`, `base_ref?`, `permission?`, `fork_from?`) |
-| **`swarm_wait`** | Block until workers need Master approval (`waiting_input`) or finish — eliminates polling. | `agent_ids[]`, `mode?` (`"any"` \| `"all"`), `timeout_sec?` (`1–300`, default `120`) |
+| **`swarm_wait`** | Wait for workers to enter `waiting_input` or settle (`any` \| `all`), pass `timeout_sec=0` for an instant non-blocking batch snapshot, or invoke as an MCP Task (SEP-1686). | `agent_ids[]?`, `group_id?`, `repo_path?`, `mode?` (`"any"` \| `"all"`), `timeout_sec?` (`0–300`, default `120`) |
 | **`swarm_reply`** | Approve/deny a pending permission request or send an answer/follow-up prompt to a worker. | `agent_id`, `decision?` (`"allow_once"` \| `"allow_always"` \| `"deny"`), `request_id?`, `reason?`, `message?` |
-| **`swarm_list`** | List active or historical workers filtered by repository, group, or status. | `repo_path?`, `group_id?`, `include_all?`, `status_filter?` |
+| **`swarm_list`** | List active or historical workers filtered by repository, group, or status (passing `group_id` preserves `completed`/`failed` workers). | `repo_path?`, `group_id?`, `include_all?`, `status_filter?` |
 | **`swarm_inspect`** | Read a worker's summary, paginated structured event logs, or Git worktree diff on demand. | `agent_id`, `view` (`"summary"` \| `"logs"` \| `"diff"`), `tail_lines?`, `cursor?`, `include_patch?` |
 | **`swarm_stop`** | Stop one or more workers and optionally clean up worktrees and branches. | `agent_ids[]`, `cleanup_worktree?`, `delete_branch?` |
-| **`session_fork`** | Fork or inspect local sessions across `agy`, `claude`, `codex`, `pi`, `t3` (T3 Code), and `cross-acp`. | `action` (`"fork"` \| `"list_queries"` \| `"list_sessions"` \| `"read_turn"`), `conversation_id?`, `source_harness?`, `query_index?`, `max_tokens?` |
-| **`t3-fork` *(MCP Prompt)*** | Exposes `/t3-fork` for browsing and forking T3 Code threads (`source_harness: "t3"`). | `args?` (`"<thread_id\|native_id\|path> [query_index\|?] [instructions]"`) |
+| **`session_query`** | Read-only cross-harness session hub (`list`, `search`, `inspect`, `read_turns`) across `agy`, `claude`, `codex` (active & archived), `pi`, `t3`, and `cross-acp`. | `action?`, `conversation_id?`, `source_harness?`, `query?`, `repo_path?`, `include_archived?`, `query_index?`, `start_turn?`, `end_turn?`, `limit?`, `cursor?`, `max_bytes?` |
+| **`session_fork`** | Build a budgeted cross-harness Context Handoff from any local session sliced at positive or negative `query_index`. | `conversation_id`, `source_harness?`, `query_index?`, `max_tokens?` |
+| **`xfork` *(MCP Prompt)*** | Exposes unified `/xfork` for searching, inspecting, and forking sessions from any local harness into the current session. | `args?` (`"[<id\|harness:id\|path> [query_index\|?] [instructions]] \| search <keyword>"`) |
 
 ---
 
@@ -336,7 +352,7 @@ Configure daemon port, approval timeout, built-in provider overrides, or **arbit
 | `config.json` | Daemon settings and built-in/custom ACP provider definitions |
 | `policy.json` | Optional hot-reloaded custom permission rules |
 | `auth.token` | Auto-generated Bearer token (`0600`) for HTTP MCP & REST API auth |
-| `state.sqlite` | Persistent worker metadata, session records, and approval state |
+| `state.sqlite` | Persistent worker metadata, session records, approval state, notification mailbox, and session bindings |
 | `logs/daemon.log` | Daemon stdout/stderr log |
 | `logs/agents/<id>.jsonl` | Per-worker normalized ACP event stream |
 | `worktrees/` | Managed isolated Git worktrees for parallel workers |

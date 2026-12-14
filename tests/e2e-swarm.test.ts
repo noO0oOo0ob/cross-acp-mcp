@@ -170,6 +170,7 @@ describe("cross-acp End-to-End Daemon + MCP + ACP Swarm", () => {
     ).tools.map((t) => t.name);
     expect(tools.sort()).toEqual([
       "session_fork",
+      "session_query",
       "swarm_inspect",
       "swarm_list",
       "swarm_reply",

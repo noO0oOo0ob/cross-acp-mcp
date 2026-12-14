@@ -1,12 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
-import {
-  buildForkHandoff,
-  listSessionQueries,
-} from "../core/context-handoff.js";
+import { buildForkHandoff } from "../core/context-handoff.js";
 import { Orchestrator } from "../core/orchestrator.js";
+import { SessionQueryService } from "../core/session-query.js";
 import { Store } from "../core/store.js";
-import { TranscriptReader } from "../core/transcript-reader.js";
+import {
+  parseHarnessPrefixedId,
+  TranscriptReader,
+} from "../core/transcript-reader.js";
 import {
   getAppPaths,
   loadDaemonConfig,
@@ -23,17 +24,15 @@ import {
 } from "../daemon/launchd.js";
 import { DaemonServer } from "../daemon/server.js";
 import { checkAllProviders } from "../drivers/index.js";
-import type {
-  NormalizedEvent,
-  ProviderName,
-  SessionSourceKind,
-} from "../types.js";
+import type { NormalizedEvent, SessionSourceKind } from "../types.js";
 import { getPackageVersion } from "../version.js";
 import {
   initHarnesses,
   parseInitTargets,
+  uninitHarnesses,
   type InitTransportMode,
 } from "./init.js";
+import { runHookCommand } from "./hook.js";
 import {
   ensureDaemonRunning,
   isDaemonHealthy,
@@ -44,15 +43,21 @@ function printUsage(): void {
   const version = getPackageVersion();
   console.log(`cross-acp v${version} — Cross-host multi-CLI ACP swarm daemon & MCP server
 
-Environment Setup & Session Fork:
-  cross-acp init [agy|claude|codex|pi|all] [--transport stdio|http] [--no-auto-approve]
-                                        Install/update MCP + skills (/t3-fork, cross-acp-swarm; +/fork for agy) + allowlists
-  cross-acp fork                        List recent sessions across agy, claude, codex, pi
-  cross-acp fork <id> ?                 List numbered queries (#1..#N / -N..-1) in a session
-  cross-acp fork <id> [query_idx] [--print]
-                                        Build budgeted Context Handoff (e.g. -1, -2, 3)
-  cross-acp fork <id> [query_idx] --prompt "<task>" [--provider agy|codex|claude|devin|pi]
-                                        Spawn an isolated worker forked from <id>
+Environment Setup & Cross-Harness Sessions:
+  cross-acp init [agy|claude|codex|pi|all] [--transport stdio|http] [--no-auto-approve] [--no-hooks]
+                                        Install/update MCP + /xfork & swarm skills + Fail-Open hooks + allowlists
+  cross-acp uninit [agy|claude|codex|pi|all] [--hooks-only]
+                                        Cleanly remove cross-acp hooks (or full MCP/skills/hooks/allowlists)
+  cross-acp session list [--harness <src>] [--repo <dir>] [--archived] [--limit <n>] [--cursor <c>] [--json]
+                                        List recent local sessions across agy, claude, codex, pi, t3, cross-acp
+  cross-acp session search <keyword> [--id <id>] [--harness <src>] [--repo <dir>] [--no-archived] [--limit <n>] [--cursor <c>] [--json]
+                                        Search across all local sessions or occurrences within a single session
+  cross-acp session inspect <id> [--harness <src>] [--start <n>] [--limit <n>] [--json]
+                                        Inspect session metadata and numbered turns (#1..#N / -N..-1)
+  cross-acp session read <id> [turn|start..end] [--harness <src>] [--max-bytes <n>] [--no-tools] [--json]
+                                        Read full turn content within byte budget (spills to file if larger)
+  cross-acp session handoff <id> [query_idx] [--harness <src>] [--max-tokens <n>] [--print]
+                                        Build budgeted Context Handoff markdown (e.g. -1, -2, 3)
 
 Service Lifecycle:
   cross-acp start                       Start the background daemon
@@ -66,12 +71,15 @@ Service Lifecycle:
 Swarm Inspection & Control:
   cross-acp doctor                      Check local ACP providers (agy, devin, codex, claude, pi)
   cross-acp ls [--all] [--repo <dir>] [--group <id>]
+  cross-acp wait [agent_id...] [--group <id>] [--repo <dir>] [--mode any|all] [--timeout <sec>]
   cross-acp diff <agent_id> [--patch]
   cross-acp reply <agent_id> (--allow | --allow-always | --deny [--reason <r>] [--request <id>] | --message <msg>)
   cross-acp kill <agent_id...> [--cleanup] [--delete-branch]
 
 MCP & Advanced:
-  cross-acp mcp-stdio                   Run stdio-to-HTTP MCP bridge (auto-starts daemon)
+  cross-acp mcp-stdio                   Run stdio-to-HTTP MCP bridge (auto-starts daemon, SSE notifications)
+  cross-acp hook <agy|codex|claude> <pre-invocation|post-tool|stop|user-prompt>
+                                        Fail-Open lifecycle hook runner (invoked by host harness configs)
   cross-acp daemon <run|start|stop|restart|status|install|uninstall|logs>
   cross-acp --version | -v              Print package version
 `);
@@ -573,6 +581,7 @@ async function handleInitCommand(
   const transport: InitTransportMode = transportFlag;
   const noStart = hasFlag(args, "--no-start");
   const autoApprove = !hasFlag(args, "--no-auto-approve");
+  const hooks = !hasFlag(args, "--no-hooks");
 
   // Strip flag values before parsing positional targets
   const filteredArgs: string[] = [];
@@ -592,6 +601,7 @@ async function handleInitCommand(
     targets,
     transport,
     autoApprove,
+    hooks,
     appPaths: paths,
     nodePath: process.execPath,
     cliEntryPath,
@@ -620,28 +630,107 @@ async function handleInitCommand(
   }
 }
 
+async function handleUninitCommand(args: string[]): Promise<void> {
+  const hooksOnly = hasFlag(args, "--hooks-only");
+  const targets = parseInitTargets(args);
+  const results = uninitHarnesses({
+    targets,
+    hooksOnly,
+  });
+
+  console.log(
+    `cross-acp v${getPackageVersion()} — cleaned ${results.length} harness(es)${hooksOnly ? " (hooks only)" : ""}:`
+  );
+  for (const r of results) {
+    console.log(`\n  [${r.harness}]`);
+    for (const f of r.removedPaths) {
+      console.log(`    ✕ removed ${f}`);
+    }
+    for (const f of r.modifiedFiles) {
+      console.log(`    ✓ updated ${f}`);
+    }
+    for (const n of r.notes) {
+      console.log(`    • ${n}`);
+    }
+  }
+}
+
+async function handleWaitWorkers(args: string[]): Promise<void> {
+  const flagsWithValues = new Set(["--mode", "--timeout", "--group", "--repo"]);
+  const agentIds: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const cur = args[i]!;
+    if (flagsWithValues.has(cur)) {
+      i += 1;
+      continue;
+    }
+    if (!cur.startsWith("-")) {
+      agentIds.push(cur);
+    }
+  }
+
+  const modeRaw = getFlagValue(args, "--mode") ?? "any";
+  if (modeRaw !== "any" && modeRaw !== "all") {
+    throw new Error(`Invalid --mode "${modeRaw}". Expected "any" or "all".`);
+  }
+  const timeoutRaw = getFlagValue(args, "--timeout");
+  const timeoutSec = timeoutRaw !== undefined ? Number(timeoutRaw) : 120;
+  if (!Number.isFinite(timeoutSec) || timeoutSec < 0 || timeoutSec > 300) {
+    throw new Error(`Invalid --timeout "${timeoutRaw}". Expected 0..300 seconds.`);
+  }
+  const groupId = getFlagValue(args, "--group");
+  const repoRaw = getFlagValue(args, "--repo");
+  const repoPath = repoRaw ? path.resolve(repoRaw) : undefined;
+
+  if (agentIds.length === 0 && !groupId && !repoPath) {
+    throw new Error(
+      "Usage: cross-acp wait [agent_id...] [--group <id>] [--repo <dir>] [--mode any|all] [--timeout <0..300>]"
+    );
+  }
+
+  const paths = getAppPaths();
+  const config = loadDaemonConfig(paths);
+  const authToken = loadOrCreateAuthToken(paths);
+  const baseUrl = `http://${config.host}:${config.port}`;
+
+  const result = await apiFetch(baseUrl, authToken, "/api/workers/wait", {
+    method: "POST",
+    body: JSON.stringify({
+      ...(agentIds.length > 0 ? { agent_ids: agentIds } : {}),
+      ...(groupId ? { group_id: groupId } : {}),
+      ...(repoPath ? { repo_path: repoPath } : {}),
+      mode: modeRaw,
+      timeout_sec: timeoutSec,
+    }),
+  });
+  console.log(JSON.stringify(result, null, 2));
+}
+
 function isSignedNonZeroInt(token: string): boolean {
   return /^[+-]?[1-9]\d*$/.test(token);
 }
 
-async function handleForkCommand(
-  args: string[],
-  cliEntryPath: string
-): Promise<void> {
+async function handleSessionCommand(args: string[]): Promise<void> {
+  const knownSubs = new Set(["list", "search", "inspect", "read", "handoff"]);
+  const first = args[0];
+  const sub = first && knownSubs.has(first) ? first : "list";
+  const subArgs = first && knownSubs.has(first) ? args.slice(1) : args;
+
   const flagsWithValues = new Set([
     "--harness",
     "--source",
     "--repo",
-    "--provider",
-    "--prompt",
-    "-p",
-    "--role",
+    "--id",
     "--limit",
+    "--cursor",
+    "--start",
+    "--end",
+    "--max-bytes",
     "--max-tokens",
   ]);
   const positionals: string[] = [];
-  for (let i = 0; i < args.length; i++) {
-    const token = args[i]!;
+  for (let i = 0; i < subArgs.length; i++) {
+    const token = subArgs[i]!;
     if (flagsWithValues.has(token)) {
       i += 1;
       continue;
@@ -652,128 +741,286 @@ async function handleForkCommand(
     positionals.push(token);
   }
 
-  const sourceHarness = (getFlagValue(args, "--harness") ??
-    getFlagValue(args, "--source") ??
+  const sourceHarness = (getFlagValue(subArgs, "--harness") ??
+    getFlagValue(subArgs, "--source") ??
     "auto") as "auto" | SessionSourceKind;
-  const repoPath = getFlagValue(args, "--repo") ?? process.cwd();
-  const limit = Number(getFlagValue(args, "--limit") ?? "12");
-  const maxTokens = getFlagValue(args, "--max-tokens")
-    ? Number(getFlagValue(args, "--max-tokens"))
-    : undefined;
-  const listMode = hasFlag(args, "--list") || positionals.length === 0;
+  const repoRaw = getFlagValue(subArgs, "--repo");
+  const repoPath = repoRaw ? path.resolve(repoRaw) : undefined;
+  const limitRaw = getFlagValue(subArgs, "--limit");
+  const limit = limitRaw ? Number(limitRaw) : undefined;
+  const cursor = getFlagValue(subArgs, "--cursor");
+  const jsonOutput = hasFlag(subArgs, "--json");
 
   const paths = getAppPaths();
   const store = new Store(paths);
   try {
     const reader = new TranscriptReader({ store });
+    const queryService = new SessionQueryService({ reader });
 
-    if (listMode) {
-      const sessions = reader.listRecentSessions({
+    if (sub === "list") {
+      const includeArchived = hasFlag(subArgs, "--archived", "--include-archived");
+      const res = await queryService.listSessions({
         sourceHarness,
         repoPath,
-        limit,
+        includeArchived,
+        limit: limit ?? 15,
+        cursor,
       });
+      if (jsonOutput) {
+        console.log(JSON.stringify(res, null, 2));
+        return;
+      }
+      const sessions = res.sessions as Array<{
+        source_harness: string;
+        turn_count: number;
+        updated_at: string;
+        conversation_id: string;
+        title: string;
+        archived?: boolean;
+      }>;
       if (sessions.length === 0) {
-        console.log("No local conversations found.");
+        console.log(
+          repoPath
+            ? `No local sessions found for ${repoPath}. Tip: omit --repo to list sessions across all workspaces.`
+            : "No local sessions found."
+        );
         return;
       }
       console.log(
-        `${"SOURCE".padEnd(10)} ${"QUERIES".padEnd(8)} ${"UPDATED".padEnd(20)} ${"CONVERSATION_ID".padEnd(38)} TITLE`
+        `${"SOURCE".padEnd(10)} ${"TURNS".padEnd(7)} ${"UPDATED".padEnd(20)} ${"SESSION_ID".padEnd(38)} TITLE`
       );
       for (const s of sessions) {
-        const updatedShort = s.updatedAt.slice(0, 19).replace("T", " ");
+        const updatedShort = s.updated_at.slice(0, 19).replace("T", " ");
+        const suffix = s.archived ? " [archived]" : "";
         console.log(
-          `${s.source.padEnd(10)} ${String(s.turnCount).padEnd(8)} ${updatedShort.padEnd(20)} ${s.conversationId.padEnd(38)} ${s.title}`
+          `${s.source_harness.padEnd(10)} ${String(s.turn_count).padEnd(7)} ${updatedShort.padEnd(20)} ${s.conversation_id.padEnd(38)} ${s.title}${suffix}`
         );
+      }
+      if (typeof res.next_cursor === "string") {
+        console.log(`\nNext page: --cursor ${res.next_cursor}`);
       }
       return;
     }
 
-    let rawId = positionals[0]!;
-    let effectiveHarness = sourceHarness;
-    const prefixMatch = /^(agy|claude|codex|pi|t3|cross-acp):(.+)$/i.exec(rawId);
-    if (prefixMatch?.[1] && prefixMatch[2]) {
-      effectiveHarness = prefixMatch[1].toLowerCase() as SessionSourceKind;
-      rawId = prefixMatch[2];
+    if (sub === "search") {
+      const keyword = positionals.join(" ").trim();
+      if (!keyword) {
+        throw new Error(
+          "Usage: cross-acp session search <keyword> [--id <session_id>] [--harness <src>] [--repo <dir>] [--no-archived] [--limit <n>] [--cursor <c>] [--json]"
+        );
+      }
+      const convId = getFlagValue(subArgs, "--id");
+      const includeArchived = !hasFlag(subArgs, "--no-archived");
+      const res = await queryService.execute({
+        action: "search",
+        query: keyword,
+        conversationId: convId,
+        sourceHarness,
+        repoPath,
+        includeArchived,
+        includeTools: !hasFlag(subArgs, "--no-tools"),
+        limit: limit ?? 15,
+        cursor,
+      });
+      if (jsonOutput) {
+        console.log(JSON.stringify(res, null, 2));
+        return;
+      }
+
+      if (res.scope === "single_session") {
+        const occs = res.occurrences as Array<{
+          query_index: number;
+          negative_index: number;
+          role: string;
+          snippet: string;
+        }>;
+        console.log(
+          `[${String(res.source_harness)}] ${String(res.conversation_id)} — "${String(res.title)}" (${String(res.total_matches)} matches)`
+        );
+        for (const o of occs) {
+          console.log(
+            `  #${String(o.query_index).padEnd(3)} (${String(o.negative_index).padStart(3)}) [${o.role}] ${o.snippet}`
+          );
+        }
+        if (typeof res.next_cursor === "string") {
+          console.log(`\nNext page: --cursor ${res.next_cursor}`);
+        }
+        return;
+      }
+
+      const results = res.results as Array<{
+        source_harness: string;
+        conversation_id: string;
+        updated_at: string;
+        title: string;
+        matched_turn_index: number | null;
+        matched_role: string;
+        match_count: number;
+        snippet: string;
+        archived?: boolean;
+      }>;
+      if (results.length === 0) {
+        console.log(`No sessions matched "${keyword}".`);
+        return;
+      }
+      for (const r of results) {
+        const updatedShort = r.updated_at.slice(0, 19).replace("T", " ");
+        const turnTag =
+          r.matched_turn_index !== null ? `#${r.matched_turn_index}` : "title";
+        const archTag = r.archived ? " [archived]" : "";
+        console.log(
+          `[${r.source_harness}] ${r.conversation_id}  (${updatedShort}, ${r.match_count} hits, ${turnTag}/${r.matched_role})${archTag}`
+        );
+        console.log(`  Title:   ${r.title}`);
+        console.log(`  Snippet: ${r.snippet}`);
+      }
+      if (typeof res.next_cursor === "string") {
+        console.log(`\nNext page: --cursor ${res.next_cursor}`);
+      }
+      return;
     }
 
-    const secondToken = positionals[1];
-    const queriesMode =
-      hasFlag(args, "--queries", "-q") || secondToken === "?";
-
-    const session = reader.readSession(rawId, effectiveHarness);
-
-    if (queriesMode) {
-      const info = listSessionQueries(session);
+    if (sub === "inspect") {
+      const rawId = positionals[0];
+      if (!rawId) {
+        throw new Error(
+          "Usage: cross-acp session inspect <id> [--harness <src>] [--start <n>] [--limit <n>] [--json]"
+        );
+      }
+      const startRaw = getFlagValue(subArgs, "--start");
+      const res = await queryService.inspectSession({
+        conversationId: rawId,
+        sourceHarness,
+        startTurn: startRaw ? Number(startRaw) : undefined,
+        limit: limit ?? 30,
+      });
+      if (jsonOutput) {
+        console.log(JSON.stringify(res, null, 2));
+        return;
+      }
       console.log(
-        `Session [${info.source_harness}] ${info.conversation_id} — "${info.title}" (${info.total_queries} queries)`
+        `Session [${String(res.source_harness)}] ${String(res.conversation_id)} — "${String(res.title)}" (${String(res.total_turns)} turns)`
       );
-      for (const q of info.queries) {
+      if (res.cwd) console.log(`  Workspace: ${String(res.cwd)}`);
+      if (res.model) console.log(`  Model:     ${String(res.model)}`);
+      const turns = res.turns as Array<{
+        query_index: number;
+        negative_index: number;
+        user_preview: string;
+        assistant_preview: string;
+        files_modified: string[];
+      }>;
+      for (const t of turns) {
         console.log(
-          `  #${String(q.query_index).padEnd(3)} (${String(q.negative_index).padStart(3)})  User: ${q.user_preview}`
+          `  #${String(t.query_index).padEnd(3)} (${String(t.negative_index).padStart(3)})  User: ${t.user_preview}`
         );
         console.log(
-          `               Reply: ${q.assistant_preview}${q.files_modified.length > 0 ? `  [files: ${q.files_modified.length}]` : ""}`
+          `               Reply: ${t.assistant_preview}${t.files_modified.length > 0 ? `  [files: ${t.files_modified.length}]` : ""}`
+        );
+      }
+      if (res.has_earlier_turns) {
+        console.log(`\nEarlier turns omitted. Pass --start 1 to view from Turn #1.`);
+      }
+      return;
+    }
+
+    if (sub === "read") {
+      const rawId = positionals[0];
+      if (!rawId) {
+        throw new Error(
+          "Usage: cross-acp session read <id> [turn|start..end] [--harness <src>] [--max-bytes <n>] [--no-tools] [--json]"
+        );
+      }
+      let queryIndex: number | undefined;
+      let startTurn = getFlagValue(subArgs, "--start")
+        ? Number(getFlagValue(subArgs, "--start"))
+        : undefined;
+      let endTurn = getFlagValue(subArgs, "--end")
+        ? Number(getFlagValue(subArgs, "--end"))
+        : undefined;
+
+      const selector = positionals[1];
+      if (selector && startTurn === undefined && endTurn === undefined) {
+        const rangeMatch = /^([+-]?[1-9]\d*)(?:\.\.|-)([+-]?[1-9]\d*)$/.exec(selector);
+        if (rangeMatch?.[1] && rangeMatch[2]) {
+          startTurn = Number(rangeMatch[1]);
+          endTurn = Number(rangeMatch[2]);
+        } else if (isSignedNonZeroInt(selector)) {
+          queryIndex = Number(selector);
+        }
+      }
+
+      const maxBytesRaw = getFlagValue(subArgs, "--max-bytes");
+      const res = await queryService.readTurns({
+        conversationId: rawId,
+        sourceHarness,
+        queryIndex,
+        startTurn,
+        endTurn,
+        includeTools: !hasFlag(subArgs, "--no-tools"),
+        maxBytes: maxBytesRaw ? Number(maxBytesRaw) : undefined,
+      });
+      if (jsonOutput) {
+        console.log(JSON.stringify(res, null, 2));
+        return;
+      }
+      const turns = res.turns as Array<{
+        query_index: number;
+        created_at?: string;
+        user_text: string;
+        assistant_text: string;
+        files_modified?: string[];
+        commands_run?: string[];
+      }>;
+      console.log(
+        `Session [${String(res.source_harness)}] ${String(res.conversation_id)} — "${String(res.title)}"`
+      );
+      for (const t of turns) {
+        console.log(`\n=== Turn #${t.query_index}${t.created_at ? ` (${t.created_at})` : ""} ===`);
+        console.log(`[User]\n${t.user_text}`);
+        if (t.files_modified && t.files_modified.length > 0) {
+          console.log(`[Files] ${t.files_modified.join(", ")}`);
+        }
+        if (t.commands_run && t.commands_run.length > 0) {
+          console.log(`[Commands] ${t.commands_run.join("; ")}`);
+        }
+        console.log(`[Assistant]\n${t.assistant_text || "(no text reply)"}`);
+      }
+      if (res.truncated && typeof res.overflow_file === "string") {
+        console.log(
+          `\nOutput truncated to inline byte budget. Complete excerpt saved to: ${res.overflow_file}`
         );
       }
       return;
     }
 
+    // sub === "handoff"
+    const rawId = positionals[0];
+    if (!rawId) {
+      throw new Error(
+        "Usage: cross-acp session handoff <id> [query_idx] [--harness <src>] [--max-tokens <n>] [--print]"
+      );
+    }
+    const parsedRef = parseHarnessPrefixedId(rawId, sourceHarness);
+    const secondToken = positionals[1];
     const queryIndex =
       secondToken !== undefined && isSignedNonZeroInt(secondToken)
         ? Number(secondToken)
         : -1;
+    const maxTokensRaw = getFlagValue(subArgs, "--max-tokens");
+    const maxTokens = maxTokensRaw ? Number(maxTokensRaw) : undefined;
 
-    const promptText =
-      getFlagValue(args, "--prompt") ?? getFlagValue(args, "-p");
-
-    if (promptText) {
-      const provider = (getFlagValue(args, "--provider") ?? "agy") as ProviderName;
-      const role =
-        getFlagValue(args, "--role") ??
-        `fork-${session.conversationId.slice(0, 8)}-q${queryIndex}`;
-      const { baseUrl, authToken } = await ensureDaemonRunning(
-        paths,
-        cliEntryPath
-      );
-      const spawnRes = await apiFetch<{ workers: unknown[] }>(
-        baseUrl,
-        authToken,
-        "/api/workers/spawn",
-        {
-          method: "POST",
-          body: JSON.stringify({
-            repo_path: path.resolve(repoPath),
-            tasks: [
-              {
-                provider,
-                role,
-                prompt: promptText,
-                fork_from: {
-                  conversation_id: session.conversationId,
-                  source_harness: session.source,
-                  query_index: queryIndex,
-                  ...(maxTokens ? { max_tokens: maxTokens } : {}),
-                },
-              },
-            ],
-          }),
-        }
-      );
-      console.log(JSON.stringify(spawnRes, null, 2));
-      return;
-    }
-
+    const session = reader.readSession(parsedRef.id, parsedRef.source);
     const handoff = buildForkHandoff(session, {
       queryIndex,
       maxTokens,
     });
-    if (hasFlag(args, "--print")) {
+    if (hasFlag(subArgs, "--print")) {
       console.log(handoff.full_handoff_markdown);
       return;
     }
 
-    console.log(`Fork handoff prepared:`);
+    console.log(`Context handoff prepared:`);
     console.log(`  Source:         [${handoff.source_harness}] ${handoff.conversation_id}`);
     console.log(`  Title:          ${handoff.title}`);
     console.log(
@@ -784,7 +1031,7 @@ async function handleForkCommand(
     );
     console.log(`  Handoff file:   ${handoff.handoff_file}`);
     console.log(
-      `\nTip: run \`/fork ${handoff.conversation_id}${queryIndex !== -1 ? ` ${queryIndex}` : ""}\` in a new session, or add \`--print\` to output markdown.`
+      `\nTip: run \`/xfork ${handoff.conversation_id}${queryIndex !== -1 ? ` ${queryIndex}` : ""}\` inside any harness, or add \`--print\` to output markdown.`
     );
   } finally {
     store.close();
@@ -865,17 +1112,29 @@ export async function runCli(cliEntryPath: string): Promise<void> {
       case "mcp-stdio":
         await runMcpStdioBridge(cliEntryPath);
         return;
+      case "hook": {
+        const res = await runHookCommand(rest);
+        if (res.stdout) process.stdout.write(res.stdout);
+        process.exitCode = res.exitCode;
+        return;
+      }
       case "init":
         await handleInitCommand(rest, cliEntryPath);
         return;
-      case "fork":
-        await handleForkCommand(rest, cliEntryPath);
+      case "uninit":
+        await handleUninitCommand(rest);
+        return;
+      case "session":
+        await handleSessionCommand(rest);
         return;
       case "doctor":
         await handleDoctor();
         return;
       case "ls":
         await handleLs(rest);
+        return;
+      case "wait":
+        await handleWaitWorkers(rest);
         return;
       case "logs":
         await handleLogs(rest);

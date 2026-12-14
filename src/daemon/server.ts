@@ -235,6 +235,7 @@ export class DaemonServer {
         if (transport.sessionId) {
           this.mcpSessions.delete(transport.sessionId);
         }
+        void mcpServer.close().catch(() => undefined);
       };
 
       await mcpServer.connect(transport);
@@ -314,12 +315,68 @@ export class DaemonServer {
     }
 
     if (method === "POST" && pathname === "/api/workers/wait") {
-      const body = (await readJsonBody(req)) as Record<string, unknown>;
+      const body = ((await readJsonBody(req)) ?? {}) as Record<string, unknown>;
       const result = await this.orchestrator.waitForWorkers({
-        agentIds: (body.agent_ids as string[]) ?? [],
+        agentIds: Array.isArray(body.agent_ids)
+          ? (body.agent_ids as string[])
+          : undefined,
+        groupId:
+          typeof body.group_id === "string" ? body.group_id : undefined,
+        repoPath:
+          typeof body.repo_path === "string" ? body.repo_path : undefined,
         mode: (body.mode as "any" | "all" | undefined) ?? "any",
         timeoutSec:
           typeof body.timeout_sec === "number" ? body.timeout_sec : 120,
+        ackNotifications:
+          typeof body.ack_notifications === "boolean"
+            ? body.ack_notifications
+            : true,
+      });
+      sendJson(res, 200, result);
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/notifications/drain") {
+      const body = ((await readJsonBody(req)) ?? {}) as Record<string, unknown>;
+      const notifications = this.orchestrator.drainNotifications({
+        sessionId:
+          typeof body.session_id === "string" ? body.session_id : undefined,
+        harness:
+          typeof body.harness === "string" ? body.harness : undefined,
+        agentIds: Array.isArray(body.agent_ids)
+          ? (body.agent_ids as string[])
+          : undefined,
+        repoPath:
+          typeof body.repo_path === "string" ? body.repo_path : undefined,
+        groupId:
+          typeof body.group_id === "string" ? body.group_id : undefined,
+        ack: typeof body.ack === "boolean" ? body.ack : true,
+        allowRepoFallback:
+          typeof body.allow_repo_fallback === "boolean"
+            ? body.allow_repo_fallback
+            : true,
+        limit: typeof body.limit === "number" ? body.limit : undefined,
+      });
+      sendJson(res, 200, { notifications });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/sessions/bind") {
+      const body = ((await readJsonBody(req)) ?? {}) as Record<string, unknown>;
+      const sessionId =
+        typeof body.session_id === "string" ? body.session_id : "";
+      const harness =
+        typeof body.harness === "string" ? body.harness : "unknown";
+      const agentIds = Array.isArray(body.agent_ids)
+        ? (body.agent_ids as string[])
+        : [];
+      const repoPath =
+        typeof body.repo_path === "string" ? body.repo_path : process.cwd();
+      const result = this.orchestrator.bindSessionWorkers({
+        sessionId,
+        harness,
+        agentIds,
+        repoPath,
       });
       sendJson(res, 200, result);
       return;
@@ -377,14 +434,14 @@ export class DaemonServer {
       return;
     }
 
-    if (method === "POST" && pathname === "/api/sessions/fork") {
+    if (method === "POST" && pathname === "/api/sessions/query") {
       const body = ((await readJsonBody(req)) ?? {}) as Record<string, unknown>;
-      const result = this.orchestrator.handleSessionFork({
+      const result = await this.orchestrator.handleSessionQuery({
         action: body.action as
-          | "fork"
-          | "list_queries"
-          | "list_sessions"
-          | "read_turn"
+          | "list"
+          | "search"
+          | "inspect"
+          | "read_turns"
           | undefined,
         conversationId:
           typeof body.conversation_id === "string"
@@ -396,13 +453,50 @@ export class DaemonServer {
           | "claude"
           | "codex"
           | "pi"
+          | "t3"
+          | "cross-acp"
+          | undefined,
+        query: typeof body.query === "string" ? body.query : undefined,
+        repoPath:
+          typeof body.repo_path === "string" ? body.repo_path : undefined,
+        includeArchived:
+          typeof body.include_archived === "boolean"
+            ? body.include_archived
+            : undefined,
+        queryIndex:
+          typeof body.query_index === "number" ? body.query_index : undefined,
+        startTurn:
+          typeof body.start_turn === "number" ? body.start_turn : undefined,
+        endTurn: typeof body.end_turn === "number" ? body.end_turn : undefined,
+        includeTools:
+          typeof body.include_tools === "boolean"
+            ? body.include_tools
+            : undefined,
+        limit: typeof body.limit === "number" ? body.limit : undefined,
+        cursor: typeof body.cursor === "string" ? body.cursor : undefined,
+        maxBytes:
+          typeof body.max_bytes === "number" ? body.max_bytes : undefined,
+      });
+      sendJson(res, 200, result);
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/sessions/fork") {
+      const body = ((await readJsonBody(req)) ?? {}) as Record<string, unknown>;
+      const result = this.orchestrator.handleSessionFork({
+        conversationId:
+          typeof body.conversation_id === "string" ? body.conversation_id : "",
+        sourceHarness: body.source_harness as
+          | "auto"
+          | "agy"
+          | "claude"
+          | "codex"
+          | "pi"
+          | "t3"
           | "cross-acp"
           | undefined,
         queryIndex:
           typeof body.query_index === "number" ? body.query_index : undefined,
-        repoPath:
-          typeof body.repo_path === "string" ? body.repo_path : undefined,
-        limit: typeof body.limit === "number" ? body.limit : undefined,
         maxTokens:
           typeof body.max_tokens === "number" ? body.max_tokens : undefined,
       });

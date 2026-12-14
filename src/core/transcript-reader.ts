@@ -28,6 +28,7 @@ export interface ParsedSession {
   turns: ParsedTurn[];
   nativeSessionId?: string;
   provider?: string;
+  archived?: boolean;
 }
 
 export interface SessionSummaryItem {
@@ -35,10 +36,46 @@ export interface SessionSummaryItem {
   source: SessionSourceKind;
   title: string;
   cwd?: string;
+  model?: string;
+  createdAt?: string;
   updatedAt: string;
   turnCount: number;
   lastQueryPreview?: string;
   transcriptPath: string;
+  nativeSessionId?: string;
+  provider?: string;
+  archived?: boolean;
+}
+
+export type SessionMatchRank =
+  | "exact_id"
+  | "exact_native_id"
+  | "prefix_id"
+  | "prefix_native_id";
+
+export interface SessionCandidateExtra {
+  agyRoot?: string;
+  codexTitle?: string;
+  codexCwd?: string;
+  t3ThreadId?: string;
+  t3UpdatedAt?: string;
+}
+
+export interface SessionCandidate {
+  source: Exclude<SessionSourceKind, "cross-acp">;
+  id: string;
+  filePath: string;
+  mtimeMs: number;
+  sizeBytes: number;
+  archived?: boolean;
+  matchRank?: SessionMatchRank;
+  extra?: SessionCandidateExtra;
+}
+
+export interface SearchableJsonlRoot {
+  source: Exclude<SessionSourceKind, "cross-acp" | "t3">;
+  rootDir: string;
+  archived?: boolean;
 }
 
 export interface TranscriptReaderOptions {
@@ -49,11 +86,41 @@ export interface TranscriptReaderOptions {
 
 const MAX_COMMAND_SUMMARY_LEN = 180;
 const MAX_STEP_FULL_LOOKUP_TEXT = 64_000;
+const MAX_SUMMARY_CACHE_ENTRIES = 2_000;
+const MAX_SESSION_CACHE_ENTRIES = 48;
+
+export function parseHarnessPrefixedId(
+  rawId: string,
+  defaultSource: "auto" | SessionSourceKind = "auto"
+): { id: string; source: "auto" | SessionSourceKind } {
+  const trimmed = rawId.trim();
+  const match = /^(agy|claude|codex|pi|t3|cross-acp):(.+)$/i.exec(trimmed);
+  if (match?.[1] && match[2]?.trim()) {
+    return {
+      source: match[1].toLowerCase() as SessionSourceKind,
+      id: match[2].trim(),
+    };
+  }
+  return { id: trimmed, source: defaultSource };
+}
 
 export class TranscriptReader {
   private readonly homeDir: string;
   private readonly env: NodeJS.ProcessEnv;
   private readonly store?: Store;
+  private readonly summaryCache = new Map<
+    string,
+    { versionKey: string; summary: SessionSummaryItem }
+  >();
+  private readonly sessionCache = new Map<
+    string,
+    { versionKey: string; session: ParsedSession }
+  >();
+  private codexTitleIndexCache?: {
+    indexPath: string;
+    versionKey: string;
+    titles: Map<string, string>;
+  };
 
   constructor(options: TranscriptReaderOptions = {}) {
     this.homeDir = options.homeDir ?? os.homedir();
@@ -62,14 +129,19 @@ export class TranscriptReader {
   }
 
   /**
-   * Resolve and parse a session by conversation/session ID (exact ID, unambiguous prefix,
-   * wkr_xxx worker ID, or direct .jsonl transcript path).
+   * Resolve and parse a session by conversation/session ID (exact ID, `<harness>:<id>`,
+   * unambiguous prefix, T3 nativeId, wkr_xxx worker ID, or direct .jsonl transcript path).
    */
   readSession(
     conversationId: string,
-    sourceHint: "auto" | SessionSourceKind = "auto"
+    sourceHint: "auto" | SessionSourceKind = "auto",
+    options: { includeArchived?: boolean } = {}
   ): ParsedSession {
-    const id = conversationId.trim();
+    const parsedRef = parseHarnessPrefixedId(conversationId, sourceHint);
+    const id = parsedRef.id;
+    const effectiveHint = parsedRef.source;
+    const includeArchived = options.includeArchived ?? true;
+
     if (!id) {
       throw new Error("conversation_id must not be empty.");
     }
@@ -77,36 +149,27 @@ export class TranscriptReader {
     // Direct file path escape hatch
     if ((id.includes("/") || id.includes("\\")) && fs.existsSync(id)) {
       const resolved = path.resolve(id);
-      const inferred = inferSourceFromPath(resolved, sourceHint);
-      return this.parseBySource(inferred, id, resolved);
+      return this.readSessionFromJsonlPath(resolved, effectiveHint);
     }
 
     // 1. Explicit or wkr_ cross-acp worker check
-    if (sourceHint === "cross-acp" || (sourceHint === "auto" && id.startsWith("wkr_"))) {
+    if (
+      effectiveHint === "cross-acp" ||
+      (effectiveHint === "auto" && id.startsWith("wkr_"))
+    ) {
       const fromWorker = this.readCrossAcpWorker(id);
       if (fromWorker) return fromWorker;
-      if (sourceHint === "cross-acp") {
+      if (effectiveHint === "cross-acp") {
         throw new Error(`cross-acp worker "${id}" was not found.`);
       }
     }
 
     const sourcesToSearch: Exclude<SessionSourceKind, "cross-acp">[] =
-      sourceHint === "auto"
+      effectiveHint === "auto"
         ? ["agy", "claude", "codex", "pi", "t3"]
-        : [sourceHint];
+        : [effectiveHint];
 
-    const matches: Array<{
-      source: Exclude<SessionSourceKind, "cross-acp">;
-      id: string;
-      filePath: string;
-      mtimeMs: number;
-      extra?: {
-        agyRoot?: string;
-        codexTitle?: string;
-        codexCwd?: string;
-        t3ThreadId?: string;
-      };
-    }> = [];
+    const matches: SessionCandidate[] = [];
 
     for (const source of sourcesToSearch) {
       if (source === "agy") {
@@ -114,49 +177,305 @@ export class TranscriptReader {
       } else if (source === "claude") {
         matches.push(...this.findClaudeMatches(id));
       } else if (source === "codex") {
-        matches.push(...this.findCodexMatches(id));
+        matches.push(...this.findCodexMatches(id, includeArchived));
       } else if (source === "pi") {
         matches.push(...this.findPiMatches(id));
       } else if (source === "t3") {
-        matches.push(...this.findT3Matches(id));
+        matches.push(...this.findT3Matches(id, includeArchived));
       }
     }
 
     if (matches.length === 0) {
-      // Fallback: if sourceHint === "auto" and store has matching worker
+      // Fallback: if effectiveHint === "auto" and store has matching worker
       const fallbackWorker = this.readCrossAcpWorker(id);
       if (fallbackWorker) return fallbackWorker;
 
       throw new Error(
-        `Conversation "${id}" not found in ${sourceHint === "auto" ? "agy, claude, codex, pi, t3, or cross-acp" : sourceHint}. ` +
-          `Tip: call session_fork with action="list_sessions" to browse available local conversations.`
+        `Conversation "${id}" not found in ${effectiveHint === "auto" ? "agy, claude, codex, pi, t3, or cross-acp" : effectiveHint}. ` +
+          `Tip: call session_query with action="list" to browse available local conversations.`
       );
     }
 
-    // Prefer exact ID match over prefix match; then newest mtime
-    const exactMatches = matches.filter(
-      (m) => m.id.toLowerCase() === id.toLowerCase()
-    );
-    const pool = exactMatches.length > 0 ? exactMatches : matches;
+    // Rank matches: exact_id > exact_native_id > prefix_id > prefix_native_id
+    const rankOrder: SessionMatchRank[] = [
+      "exact_id",
+      "exact_native_id",
+      "prefix_id",
+      "prefix_native_id",
+    ];
+    let pool: SessionCandidate[] = matches;
+    let winningRank: SessionMatchRank = "prefix_native_id";
+    for (const rank of rankOrder) {
+      const bucket = matches.filter((m) => (m.matchRank ?? inferMatchRank(m.id, id)) === rank);
+      if (bucket.length > 0) {
+        pool = bucket;
+        winningRank = rank;
+        break;
+      }
+    }
+
     const distinctIds = new Set(pool.map((m) => `${m.source}:${m.id}`));
-    if (exactMatches.length === 0 && distinctIds.size > 1) {
-      const sample = Array.from(distinctIds).slice(0, 5).join(", ");
+    const isPrefixMatch =
+      winningRank === "prefix_id" || winningRank === "prefix_native_id";
+    if (isPrefixMatch && distinctIds.size > 1) {
+      const sample = Array.from(distinctIds).slice(0, 6).join(", ");
       throw new Error(
-        `Ambiguous conversation prefix "${id}" matched ${distinctIds.size} sessions (${sample}). Please provide a longer ID.`
+        `Ambiguous conversation prefix "${id}" matched ${distinctIds.size} sessions (${sample}). Please provide a longer ID or prefix with <harness>:<id>.`
       );
     }
 
     pool.sort((a, b) => b.mtimeMs - a.mtimeMs);
     const chosen = pool[0]!;
-    return this.parseBySource(chosen.source, chosen.id, chosen.filePath, chosen.extra);
+    return this.readCandidateSession(chosen);
   }
 
   /**
-   * List recent sessions across one or all local harnesses, optionally prioritizing or filtering by repoPath.
+   * Read a JSONL transcript directly by file path (used both by direct path escape hatch
+   * and by ripgrep-accelerated cross-session search).
+   */
+  readSessionFromJsonlPath(
+    filePath: string,
+    sourceHint: "auto" | SessionSourceKind = "auto",
+    options: { archived?: boolean } = {}
+  ): ParsedSession {
+    let resolved = path.resolve(filePath);
+    const inferred = inferSourceFromPath(resolved, sourceHint);
+
+    if (inferred === "agy") {
+      // Normalize sibling transcript_full.jsonl back to transcript.jsonl when present
+      if (path.basename(resolved) === "transcript_full.jsonl") {
+        const compactSibling = path.join(path.dirname(resolved), "transcript.jsonl");
+        if (statFileSafe(compactSibling)) {
+          resolved = compactSibling;
+        }
+      }
+      const agyMeta = extractAgyPathMeta(resolved);
+      const st = statFileSafe(resolved);
+      return this.readCandidateSession({
+        source: "agy",
+        id: agyMeta.conversationId,
+        filePath: resolved,
+        mtimeMs: st?.mtimeMs ?? 0,
+        sizeBytes: st?.size ?? 0,
+        extra: agyMeta.agyRoot ? { agyRoot: agyMeta.agyRoot } : undefined,
+      });
+    }
+
+    if (inferred === "codex") {
+      const st = statFileSafe(resolved);
+      const id = extractCodexIdFromFilename(path.basename(resolved));
+      const archived =
+        options.archived ??
+        resolved.replace(/\\/g, "/").includes("/archived_sessions/");
+      const titles = this.readCodexThreadTitles(this.getCodexHome());
+      return this.readCandidateSession({
+        source: "codex",
+        id,
+        filePath: resolved,
+        mtimeMs: st?.mtimeMs ?? 0,
+        sizeBytes: st?.size ?? 0,
+        archived,
+        extra: { codexTitle: titles.get(id) },
+      });
+    }
+
+    if (inferred === "claude") {
+      const st = statFileSafe(resolved);
+      const id = path.basename(resolved, ".jsonl");
+      return this.readCandidateSession({
+        source: "claude",
+        id,
+        filePath: resolved,
+        mtimeMs: st?.mtimeMs ?? 0,
+        sizeBytes: st?.size ?? 0,
+      });
+    }
+
+    if (inferred === "pi") {
+      const st = statFileSafe(resolved);
+      const id = extractPiIdFromFileOrHeader(resolved);
+      return this.readCandidateSession({
+        source: "pi",
+        id,
+        filePath: resolved,
+        mtimeMs: st?.mtimeMs ?? 0,
+        sizeBytes: st?.size ?? 0,
+      });
+    }
+
+    const st = statFileSafe(resolved);
+    return this.readCandidateSession({
+      source: inferred,
+      id: path.basename(resolved, path.extname(resolved)),
+      filePath: resolved,
+      mtimeMs: st?.mtimeMs ?? 0,
+      sizeBytes: st?.size ?? 0,
+    });
+  }
+
+  /**
+   * Discover candidate session descriptors across one or all local harnesses, sorted newest-first.
+   */
+  discoverSessionCandidates(options: {
+    sourceHarness?: "auto" | SessionSourceKind;
+    includeArchived?: boolean;
+    maxPerSource?: number;
+  } = {}): SessionCandidate[] {
+    const filterSource = options.sourceHarness ?? "auto";
+    const includeArchived = options.includeArchived ?? false;
+    const maxPerSource = Math.max(options.maxPerSource ?? 80, 1);
+
+    const candidates: SessionCandidate[] = [];
+
+    if (filterSource === "auto" || filterSource === "agy") {
+      candidates.push(...this.discoverRecentAgyCandidates(maxPerSource));
+    }
+    if (filterSource === "auto" || filterSource === "claude") {
+      candidates.push(...this.discoverRecentClaudeCandidates(maxPerSource));
+    }
+    if (filterSource === "auto" || filterSource === "codex") {
+      candidates.push(
+        ...this.discoverRecentCodexCandidates(maxPerSource, includeArchived)
+      );
+    }
+    if (filterSource === "auto" || filterSource === "pi") {
+      candidates.push(...this.discoverRecentPiCandidates(maxPerSource));
+    }
+    if (filterSource === "auto" || filterSource === "t3") {
+      candidates.push(
+        ...this.discoverRecentT3Candidates(maxPerSource, includeArchived)
+      );
+    }
+
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    return candidates;
+  }
+
+  /**
+   * Return cached or freshly parsed full ParsedSession for a candidate.
+   */
+  readCandidateSession(candidate: SessionCandidate): ParsedSession {
+    const cacheKey = `${candidate.source}:${candidate.id}:${candidate.filePath}`;
+    const versionKey = this.computeCandidateVersionKey(candidate);
+    const cached = this.sessionCache.get(cacheKey);
+    if (cached && cached.versionKey === versionKey) {
+      // Refresh LRU recency
+      this.sessionCache.delete(cacheKey);
+      this.sessionCache.set(cacheKey, cached);
+      return cached.session;
+    }
+
+    const parsed = this.parseBySource(
+      candidate.source,
+      candidate.id,
+      candidate.filePath,
+      candidate.extra,
+      candidate.archived
+    );
+    this.setSessionCache(cacheKey, versionKey, parsed);
+    this.setSummaryCache(cacheKey, versionKey, summaryFromParsedSession(parsed));
+    return parsed;
+  }
+
+  /**
+   * Return cached or freshly built lightweight SessionSummaryItem for a candidate.
+   */
+  readCandidateSummary(candidate: SessionCandidate): SessionSummaryItem | undefined {
+    const cacheKey = `${candidate.source}:${candidate.id}:${candidate.filePath}`;
+    const versionKey = this.computeCandidateVersionKey(candidate);
+    const cached = this.summaryCache.get(cacheKey);
+    if (cached && cached.versionKey === versionKey) {
+      this.summaryCache.delete(cacheKey);
+      this.summaryCache.set(cacheKey, cached);
+      return cached.summary;
+    }
+
+    const parsed = this.readCandidateSession(candidate);
+    if (parsed.turns.length === 0) return undefined;
+    return summaryFromParsedSession(parsed);
+  }
+
+  /**
+   * Return existing JSONL root directories for ripgrep/stream search across harnesses.
+   */
+  getSearchableJsonlRoots(
+    sourceHarness: "auto" | SessionSourceKind = "auto",
+    includeArchived = true
+  ): SearchableJsonlRoot[] {
+    const roots: SearchableJsonlRoot[] = [];
+
+    if (sourceHarness === "auto" || sourceHarness === "agy") {
+      for (const agyRoot of this.getAgyRoots()) {
+        const brainDir = path.join(agyRoot, "brain");
+        if (isDirSafe(brainDir)) {
+          roots.push({ source: "agy", rootDir: brainDir });
+        }
+      }
+    }
+
+    if (sourceHarness === "auto" || sourceHarness === "claude") {
+      const claudeProjects = this.getClaudeProjectsDir();
+      if (isDirSafe(claudeProjects)) {
+        roots.push({ source: "claude", rootDir: claudeProjects });
+      }
+    }
+
+    if (sourceHarness === "auto" || sourceHarness === "codex") {
+      const codexHome = this.getCodexHome();
+      const sessionsDir = path.join(codexHome, "sessions");
+      if (isDirSafe(sessionsDir)) {
+        roots.push({ source: "codex", rootDir: sessionsDir, archived: false });
+      }
+      if (includeArchived) {
+        const archivedDir = path.join(codexHome, "archived_sessions");
+        if (isDirSafe(archivedDir)) {
+          roots.push({ source: "codex", rootDir: archivedDir, archived: true });
+        }
+      }
+    }
+
+    if (sourceHarness === "auto" || sourceHarness === "pi") {
+      const piSessions = this.getPiSessionsDir();
+      if (isDirSafe(piSessions)) {
+        roots.push({ source: "pi", rootDir: piSessions });
+      }
+    }
+
+    return roots;
+  }
+
+  getT3DbPaths(): string[] {
+    return this.getT3StateDbPaths();
+  }
+
+  getCodexTitleIndex(): Map<string, string> {
+    return this.readCodexThreadTitles(this.getCodexHome());
+  }
+
+  listCrossAcpWorkerSessions(repoPath?: string): ParsedSession[] {
+    if (!this.store) return [];
+    const normalizedRepo = repoPath ? normalizePathSafe(repoPath) : undefined;
+    const workers = this.store.listWorkers({ includeAll: true });
+    const out: ParsedSession[] = [];
+    for (const w of workers) {
+      const parsed = this.readCrossAcpWorker(w.agentId);
+      if (!parsed || parsed.turns.length === 0) continue;
+      if (normalizedRepo && !matchesRepoPath(parsed.cwd, normalizedRepo)) {
+        continue;
+      }
+      out.push(parsed);
+    }
+    return out;
+  }
+
+  /**
+   * List recent sessions across one or all local harnesses.
+   * When `repoPath` is provided, strictly filters to sessions matching that workspace/repo.
    */
   listRecentSessions(options: {
     sourceHarness?: "auto" | SessionSourceKind;
     repoPath?: string;
+    includeArchived?: boolean;
     limit?: number;
   } = {}): SessionSummaryItem[] {
     const limit = Math.min(Math.max(options.limit ?? 10, 1), 50);
@@ -164,110 +483,115 @@ export class TranscriptReader {
       ? normalizePathSafe(options.repoPath)
       : undefined;
     const filterSource = options.sourceHarness ?? "auto";
+    const includeArchived = options.includeArchived ?? false;
 
-    const candidates: Array<{
-      source: Exclude<SessionSourceKind, "cross-acp">;
-      id: string;
-      filePath: string;
-      mtimeMs: number;
-      extra?: {
-        agyRoot?: string;
-        codexTitle?: string;
-        codexCwd?: string;
-        t3ThreadId?: string;
-      };
-    }> = [];
+    // Scan deeper when filtering strictly by repoPath so older matching sessions are found
+    const maxPerSource = normalizedRepo
+      ? Math.max(limit * 10, 160)
+      : Math.max(limit * 4, 40);
 
-    if (filterSource === "auto" || filterSource === "agy") {
-      candidates.push(...this.discoverRecentAgyCandidates(limit * 4));
-    }
-    if (filterSource === "auto" || filterSource === "claude") {
-      candidates.push(...this.discoverRecentClaudeCandidates(limit * 4));
-    }
-    if (filterSource === "auto" || filterSource === "codex") {
-      candidates.push(...this.discoverRecentCodexCandidates(limit * 4));
-    }
-    if (filterSource === "auto" || filterSource === "pi") {
-      candidates.push(...this.discoverRecentPiCandidates(limit * 4));
-    }
-    if (filterSource === "t3") {
-      candidates.push(...this.discoverRecentT3Candidates(limit * 4));
-    }
-
-    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const candidates = this.discoverSessionCandidates({
+      sourceHarness: filterSource,
+      includeArchived,
+      maxPerSource,
+    });
 
     const summaries: SessionSummaryItem[] = [];
     const seen = new Set<string>();
 
     // Include cross-acp workers if requested
     if (this.store && (filterSource === "auto" || filterSource === "cross-acp")) {
-      const workers = this.store.listWorkers({
-        includeAll: true,
-        repoPath: options.repoPath,
-      });
-      for (const w of workers.slice(0, limit)) {
-        const parsed = this.readCrossAcpWorker(w.agentId);
-        if (!parsed || parsed.turns.length === 0) continue;
-        summaries.push({
-          conversationId: parsed.conversationId,
-          source: "cross-acp",
-          title: parsed.title,
-          cwd: parsed.cwd,
-          updatedAt: parsed.updatedAt,
-          turnCount: parsed.turns.length,
-          lastQueryPreview: truncateOneLine(parsed.turns.at(-1)?.userText ?? "", 100),
-          transcriptPath: parsed.transcriptPath,
-        });
+      for (const parsed of this.listCrossAcpWorkerSessions(options.repoPath)) {
+        const key = `cross-acp:${parsed.conversationId}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        summaries.push(summaryFromParsedSession(parsed));
       }
     }
 
+    const scanCap = normalizedRepo ? candidates.length : Math.max(limit * 3, 30);
+    let matchedCount = summaries.length;
+
     for (const c of candidates) {
-      if (summaries.length >= limit * 3) break;
+      if (!normalizedRepo && matchedCount >= scanCap) break;
+      if (normalizedRepo && matchedCount >= limit * 2) break;
+
       const dedupeKey = `${c.source}:${c.id}`;
       if (seen.has(dedupeKey)) continue;
       seen.add(dedupeKey);
 
       try {
-        const parsed = this.parseBySource(c.source, c.id, c.filePath, c.extra);
-        if (parsed.turns.length === 0) continue;
-        summaries.push({
-          conversationId: parsed.conversationId,
-          source: parsed.source,
-          title: parsed.title,
-          cwd: parsed.cwd,
-          updatedAt: parsed.updatedAt,
-          turnCount: parsed.turns.length,
-          lastQueryPreview: truncateOneLine(parsed.turns.at(-1)?.userText ?? "", 100),
-          transcriptPath: parsed.transcriptPath,
-        });
+        const summary = this.readCandidateSummary(c);
+        if (!summary || summary.turnCount === 0) continue;
+        if (normalizedRepo && !matchesRepoPath(summary.cwd, normalizedRepo)) {
+          continue;
+        }
+        summaries.push(summary);
+        matchedCount += 1;
       } catch {
         // Skip unreadable or empty transcripts
       }
     }
 
-    // Sort: if repoPath provided, sessions matching repoPath come first, then by updatedAt DESC
-    summaries.sort((a, b) => {
-      if (normalizedRepo) {
-        const aMatch = matchesRepo(a.cwd, normalizedRepo) ? 1 : 0;
-        const bMatch = matchesRepo(b.cwd, normalizedRepo) ? 1 : 0;
-        if (aMatch !== bMatch) return bMatch - aMatch;
-      }
-      return b.updatedAt.localeCompare(a.updatedAt);
-    });
-
+    summaries.sort(compareSessionSummaries);
     return summaries.slice(0, limit);
+  }
+
+  private computeCandidateVersionKey(candidate: SessionCandidate): string {
+    if (candidate.source === "t3") {
+      return `t3:${candidate.extra?.t3UpdatedAt ?? candidate.mtimeMs}`;
+    }
+    let key = `${candidate.mtimeMs}:${candidate.sizeBytes}`;
+    if (candidate.source === "agy") {
+      const fullSibling = path.join(
+        path.dirname(candidate.filePath),
+        "transcript_full.jsonl"
+      );
+      const fullStat = statFileSafe(fullSibling);
+      if (fullStat) {
+        key += `:full:${fullStat.mtimeMs}:${fullStat.size}`;
+      }
+    }
+    if (candidate.source === "codex" && candidate.extra?.codexTitle) {
+      key += `:t:${candidate.extra.codexTitle}`;
+    }
+    return key;
+  }
+
+  private setSummaryCache(
+    key: string,
+    versionKey: string,
+    summary: SessionSummaryItem
+  ): void {
+    if (this.summaryCache.has(key)) {
+      this.summaryCache.delete(key);
+    } else if (this.summaryCache.size >= MAX_SUMMARY_CACHE_ENTRIES) {
+      const oldestKey = this.summaryCache.keys().next().value;
+      if (oldestKey !== undefined) this.summaryCache.delete(oldestKey);
+    }
+    this.summaryCache.set(key, { versionKey, summary });
+  }
+
+  private setSessionCache(
+    key: string,
+    versionKey: string,
+    session: ParsedSession
+  ): void {
+    if (this.sessionCache.has(key)) {
+      this.sessionCache.delete(key);
+    } else if (this.sessionCache.size >= MAX_SESSION_CACHE_ENTRIES) {
+      const oldestKey = this.sessionCache.keys().next().value;
+      if (oldestKey !== undefined) this.sessionCache.delete(oldestKey);
+    }
+    this.sessionCache.set(key, { versionKey, session });
   }
 
   private parseBySource(
     source: Exclude<SessionSourceKind, "cross-acp">,
     id: string,
     filePath: string,
-    extra?: {
-      agyRoot?: string;
-      codexTitle?: string;
-      codexCwd?: string;
-      t3ThreadId?: string;
-    }
+    extra?: SessionCandidateExtra,
+    archived?: boolean
   ): ParsedSession {
     switch (source) {
       case "agy":
@@ -275,7 +599,7 @@ export class TranscriptReader {
       case "claude":
         return this.parseClaudeTranscript(id, filePath);
       case "codex":
-        return this.parseCodexTranscript(id, filePath, extra);
+        return this.parseCodexTranscript(id, filePath, extra, archived);
       case "pi":
         return this.parsePiTranscript(id, filePath);
       case "t3":
@@ -314,14 +638,9 @@ export class TranscriptReader {
     return [...unique];
   }
 
-  private findAgyMatches(idOrPrefix: string) {
-    const out: Array<{
-      source: "agy";
-      id: string;
-      filePath: string;
-      mtimeMs: number;
-      extra: { agyRoot: string };
-    }> = [];
+  private findAgyMatches(idOrPrefix: string): SessionCandidate[] {
+    const out: SessionCandidate[] = [];
+    const queryLower = idOrPrefix.toLowerCase();
 
     for (const root of this.getAgyRoots()) {
       const brainDir = path.join(root, "brain");
@@ -341,6 +660,8 @@ export class TranscriptReader {
           id: idOrPrefix,
           filePath: exactFile,
           mtimeMs: exactStat.mtimeMs,
+          sizeBytes: exactStat.size,
+          matchRank: "exact_id",
           extra: { agyRoot: root },
         });
         continue;
@@ -348,7 +669,7 @@ export class TranscriptReader {
 
       // Prefix scan
       for (const entry of readDirSafe(brainDir)) {
-        if (!entry.toLowerCase().startsWith(idOrPrefix.toLowerCase())) continue;
+        if (!entry.toLowerCase().startsWith(queryLower)) continue;
         const candidate = path.join(
           brainDir,
           entry,
@@ -363,6 +684,8 @@ export class TranscriptReader {
             id: entry,
             filePath: candidate,
             mtimeMs: st.mtimeMs,
+            sizeBytes: st.size,
+            matchRank: entry.toLowerCase() === queryLower ? "exact_id" : "prefix_id",
             extra: { agyRoot: root },
           });
         }
@@ -371,14 +694,8 @@ export class TranscriptReader {
     return out;
   }
 
-  private discoverRecentAgyCandidates(maxCount: number) {
-    const items: Array<{
-      source: "agy";
-      id: string;
-      filePath: string;
-      mtimeMs: number;
-      extra: { agyRoot: string };
-    }> = [];
+  private discoverRecentAgyCandidates(maxCount: number): SessionCandidate[] {
+    const items: SessionCandidate[] = [];
     for (const root of this.getAgyRoots()) {
       const brainDir = path.join(root, "brain");
       if (!isDirSafe(brainDir)) continue;
@@ -397,6 +714,7 @@ export class TranscriptReader {
             id: entry,
             filePath: candidate,
             mtimeMs: st.mtimeMs,
+            sizeBytes: st.size,
             extra: { agyRoot: root },
           });
         }
@@ -616,15 +934,11 @@ export class TranscriptReader {
     return path.join(path.resolve(claudeHome), "projects");
   }
 
-  private findClaudeMatches(idOrPrefix: string) {
+  private findClaudeMatches(idOrPrefix: string): SessionCandidate[] {
     const projectsDir = this.getClaudeProjectsDir();
     if (!isDirSafe(projectsDir)) return [];
-    const out: Array<{
-      source: "claude";
-      id: string;
-      filePath: string;
-      mtimeMs: number;
-    }> = [];
+    const out: SessionCandidate[] = [];
+    const queryLower = idOrPrefix.toLowerCase();
 
     for (const proj of readDirSafe(projectsDir)) {
       const projDir = path.join(projectsDir, proj);
@@ -632,26 +946,28 @@ export class TranscriptReader {
       for (const entry of readDirSafe(projDir)) {
         if (!entry.endsWith(".jsonl")) continue;
         const baseId = entry.slice(0, -".jsonl".length);
-        if (!baseId.toLowerCase().startsWith(idOrPrefix.toLowerCase())) continue;
+        if (!baseId.toLowerCase().startsWith(queryLower)) continue;
         const fullPath = path.join(projDir, entry);
         const st = statFileSafe(fullPath);
         if (st) {
-          out.push({ source: "claude", id: baseId, filePath: fullPath, mtimeMs: st.mtimeMs });
+          out.push({
+            source: "claude",
+            id: baseId,
+            filePath: fullPath,
+            mtimeMs: st.mtimeMs,
+            sizeBytes: st.size,
+            matchRank: baseId.toLowerCase() === queryLower ? "exact_id" : "prefix_id",
+          });
         }
       }
     }
     return out;
   }
 
-  private discoverRecentClaudeCandidates(maxCount: number) {
+  private discoverRecentClaudeCandidates(maxCount: number): SessionCandidate[] {
     const projectsDir = this.getClaudeProjectsDir();
     if (!isDirSafe(projectsDir)) return [];
-    const items: Array<{
-      source: "claude";
-      id: string;
-      filePath: string;
-      mtimeMs: number;
-    }> = [];
+    const items: SessionCandidate[] = [];
 
     for (const proj of readDirSafe(projectsDir)) {
       const projDir = path.join(projectsDir, proj);
@@ -666,6 +982,7 @@ export class TranscriptReader {
             id: entry.slice(0, -".jsonl".length),
             filePath: fullPath,
             mtimeMs: st.mtimeMs,
+            sizeBytes: st.size,
           });
         }
       }
@@ -829,9 +1146,20 @@ export class TranscriptReader {
   }
 
   private readCodexThreadTitles(codexHome: string): Map<string, string> {
-    const names = new Map<string, string>();
     const indexPath = path.join(codexHome, "session_index.jsonl");
-    if (!statFileSafe(indexPath)) return names;
+    const st = statFileSafe(indexPath);
+    if (!st) return new Map();
+
+    const versionKey = `${st.mtimeMs}:${st.size}`;
+    if (
+      this.codexTitleIndexCache &&
+      this.codexTitleIndexCache.indexPath === indexPath &&
+      this.codexTitleIndexCache.versionKey === versionKey
+    ) {
+      return this.codexTitleIndexCache.titles;
+    }
+
+    const names = new Map<string, string>();
     try {
       const content = fs.readFileSync(indexPath, "utf8");
       for (const line of content.split("\n")) {
@@ -853,71 +1181,128 @@ export class TranscriptReader {
     } catch {
       // ignore
     }
+    this.codexTitleIndexCache = { indexPath, versionKey, titles: names };
     return names;
   }
 
-  private discoverRecentCodexCandidates(maxCount: number) {
-    const codexHome = this.getCodexHome();
-    const sessionsDir = path.join(codexHome, "sessions");
-    if (!isDirSafe(sessionsDir)) return [];
+  private walkCodexDir(
+    rootDir: string,
+    archived: boolean,
+    titles: Map<string, string>,
+    out: SessionCandidate[],
+    options: { maxCount?: number; idFilterLower?: string } = {}
+  ): void {
+    if (!isDirSafe(rootDir)) return;
 
-    const titles = this.readCodexThreadTitles(codexHome);
-    const items: Array<{
-      source: "codex";
-      id: string;
-      filePath: string;
-      mtimeMs: number;
-      extra: { codexTitle?: string };
-    }> = [];
-
-    const years = readDirSafe(sessionsDir).sort().reverse();
-    for (const year of years) {
-      const yDir = path.join(sessionsDir, year);
-      if (!isDirSafe(yDir)) continue;
-      for (const month of readDirSafe(yDir).sort().reverse()) {
-        const mDir = path.join(yDir, month);
-        if (!isDirSafe(mDir)) continue;
-        for (const day of readDirSafe(mDir).sort().reverse()) {
-          const dDir = path.join(mDir, day);
-          if (!isDirSafe(dDir)) continue;
-          for (const entry of readDirSafe(dDir).sort().reverse()) {
-            if (!entry.endsWith(".jsonl")) continue;
-            const fullPath = path.join(dDir, entry);
-            const st = statFileSafe(fullPath);
-            if (!st) continue;
-            const uuidMatch =
-              /-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:_[0-9a-f-]+)?\.jsonl$/i.exec(
-                entry
-              );
-            const id = uuidMatch?.[1] ?? entry.slice(0, -".jsonl".length);
-            items.push({
-              source: "codex",
-              id,
-              filePath: fullPath,
-              mtimeMs: st.mtimeMs,
-              extra: { codexTitle: titles.get(id) },
-            });
-            if (items.length >= maxCount) return items;
-          }
+    const visitFile = (fullPath: string, entryName: string): boolean => {
+      if (!entryName.endsWith(".jsonl")) return false;
+      const id = extractCodexIdFromFilename(entryName);
+      if (options.idFilterLower) {
+        const idLower = id.toLowerCase();
+        const baseLower = entryName.toLowerCase();
+        if (
+          !idLower.startsWith(options.idFilterLower) &&
+          !baseLower.includes(options.idFilterLower)
+        ) {
+          return false;
         }
       }
-    }
-    return items;
+      const st = statFileSafe(fullPath);
+      if (!st) return false;
+      const matchRank: SessionMatchRank | undefined = options.idFilterLower
+        ? id.toLowerCase() === options.idFilterLower
+          ? "exact_id"
+          : "prefix_id"
+        : undefined;
+      out.push({
+        source: "codex",
+        id,
+        filePath: fullPath,
+        mtimeMs: st.mtimeMs,
+        sizeBytes: st.size,
+        archived,
+        matchRank,
+        extra: { codexTitle: titles.get(id) },
+      });
+      return options.maxCount !== undefined && out.length >= options.maxCount;
+    };
+
+    // Walk newest-first across both flat files (archived_sessions/) and nested YYYY/MM/DD/ (sessions/)
+    const walkRecursive = (dir: string, depth: number): boolean => {
+      if (depth > 4) return false;
+      const entries = readDirSafe(dir).sort().reverse();
+      for (const entry of entries) {
+        const fullPath = path.join(dir, entry);
+        if (entry.endsWith(".jsonl")) {
+          if (visitFile(fullPath, entry)) return true;
+        } else if (isDirSafe(fullPath)) {
+          if (walkRecursive(fullPath, depth + 1)) return true;
+        }
+      }
+      return false;
+    };
+
+    walkRecursive(rootDir, 0);
   }
 
-  private findCodexMatches(idOrPrefix: string) {
-    const all = this.discoverRecentCodexCandidates(500);
-    return all.filter(
-      (item) =>
-        item.id.toLowerCase().startsWith(idOrPrefix.toLowerCase()) ||
-        path.basename(item.filePath).toLowerCase().includes(idOrPrefix.toLowerCase())
-    );
+  private discoverRecentCodexCandidates(
+    maxCount: number,
+    includeArchived = false
+  ): SessionCandidate[] {
+    const codexHome = this.getCodexHome();
+    const titles = this.readCodexThreadTitles(codexHome);
+    const items: SessionCandidate[] = [];
+
+    this.walkCodexDir(path.join(codexHome, "sessions"), false, titles, items, {
+      maxCount: includeArchived ? maxCount : maxCount,
+    });
+
+    if (includeArchived) {
+      const archivedItems: SessionCandidate[] = [];
+      this.walkCodexDir(
+        path.join(codexHome, "archived_sessions"),
+        true,
+        titles,
+        archivedItems,
+        { maxCount }
+      );
+      items.push(...archivedItems);
+    }
+
+    items.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    return items.slice(0, maxCount);
+  }
+
+  private findCodexMatches(
+    idOrPrefix: string,
+    includeArchived = true
+  ): SessionCandidate[] {
+    const codexHome = this.getCodexHome();
+    const titles = this.readCodexThreadTitles(codexHome);
+    const idFilterLower = idOrPrefix.toLowerCase();
+    const out: SessionCandidate[] = [];
+
+    // Unlimited filename/UUID walk so older & archived Codex sessions always resolve by ID
+    this.walkCodexDir(path.join(codexHome, "sessions"), false, titles, out, {
+      idFilterLower,
+    });
+    if (includeArchived) {
+      this.walkCodexDir(
+        path.join(codexHome, "archived_sessions"),
+        true,
+        titles,
+        out,
+        { idFilterLower }
+      );
+    }
+    return out;
   }
 
   private parseCodexTranscript(
     fallbackId: string,
     transcriptPath: string,
-    extra?: { codexTitle?: string; codexCwd?: string }
+    extra?: { codexTitle?: string; codexCwd?: string },
+    archived?: boolean
   ): ParsedSession {
     const stat = fs.statSync(transcriptPath);
     const lines = fs
@@ -930,6 +1315,8 @@ export class TranscriptReader {
     let model: string | undefined;
     let firstCreatedAt: string | undefined;
     let lastCreatedAt: string | undefined;
+    const isArchived =
+      archived ?? transcriptPath.replace(/\\/g, "/").includes("/archived_sessions/");
 
     const turns: ParsedTurn[] = [];
     let currentTurn: {
@@ -954,6 +1341,14 @@ export class TranscriptReader {
         });
       }
       currentTurn = null;
+    };
+
+    const appendAssistantText = (text: string) => {
+      const cleaned = text.trim();
+      if (!cleaned || !currentTurn) return;
+      const last = currentTurn.assistantParts.at(-1);
+      if (last === cleaned) return;
+      currentTurn.assistantParts.push(cleaned);
     };
 
     const startOrDedupeUserTurn = (rawText: string, ts?: string) => {
@@ -1027,10 +1422,47 @@ export class TranscriptReader {
         continue;
       }
 
-      if (rec.type === "event_msg" && payload?.type === "user_message") {
-        const msg = typeof payload.message === "string" ? payload.message : "";
-        startOrDedupeUserTurn(msg, ts);
-        continue;
+      if (rec.type === "event_msg" && payload) {
+        if (payload.type === "user_message") {
+          const msg = typeof payload.message === "string" ? payload.message : "";
+          startOrDedupeUserTurn(msg, ts);
+          continue;
+        }
+        if (payload.type === "agent_message") {
+          const msg = typeof payload.message === "string" ? payload.message : "";
+          appendAssistantText(msg);
+          continue;
+        }
+        // Newer Codex paginated rollouts emit item_completed(UserMessage / AgentMessage)
+        if (
+          payload.type === "item_completed" &&
+          payload.item &&
+          typeof payload.item === "object"
+        ) {
+          const item = payload.item as Record<string, unknown>;
+          const itemType =
+            typeof item.type === "string" ? item.type.toLowerCase() : "";
+          if (itemType === "user_message" || itemType === "usermessage") {
+            const msg =
+              typeof item.message === "string"
+                ? item.message
+                : typeof item.text === "string"
+                  ? item.text
+                  : extractContentBlocksText(item.content);
+            startOrDedupeUserTurn(msg, ts);
+            continue;
+          }
+          if (itemType === "agent_message" || itemType === "agentmessage") {
+            const msg =
+              typeof item.message === "string"
+                ? item.message
+                : typeof item.text === "string"
+                  ? item.text
+                  : extractContentBlocksText(item.content);
+            appendAssistantText(msg);
+            continue;
+          }
+        }
       }
 
       if (rec.type === "response_item" && payload) {
@@ -1040,8 +1472,7 @@ export class TranscriptReader {
           if (role === "user") {
             startOrDedupeUserTurn(text, ts);
           } else if (role === "assistant" && text) {
-            const turn = currentTurn as { assistantParts: string[] } | null;
-            if (turn) turn.assistantParts.push(text);
+            appendAssistantText(text);
           }
           continue;
         }
@@ -1100,6 +1531,7 @@ export class TranscriptReader {
       updatedAt: lastCreatedAt ?? stat.mtime.toISOString(),
       turns,
       nativeSessionId: sessionId,
+      ...(isArchived ? { archived: true } : {}),
     };
   }
 
@@ -1119,16 +1551,11 @@ export class TranscriptReader {
     return path.resolve(base, "sessions");
   }
 
-  private discoverRecentPiCandidates(maxCount: number) {
+  private discoverRecentPiCandidates(maxCount: number): SessionCandidate[] {
     const sessionsDir = this.getPiSessionsDir();
     if (!isDirSafe(sessionsDir)) return [];
 
-    const items: Array<{
-      source: "pi";
-      id: string;
-      filePath: string;
-      mtimeMs: number;
-    }> = [];
+    const items: SessionCandidate[] = [];
 
     for (const entry of readDirSafe(sessionsDir)) {
       const entryPath = path.join(sessionsDir, entry);
@@ -1147,7 +1574,13 @@ export class TranscriptReader {
         const st = statFileSafe(fp);
         if (!st) continue;
         const id = extractPiIdFromFileOrHeader(fp);
-        items.push({ source: "pi", id, filePath: fp, mtimeMs: st.mtimeMs });
+        items.push({
+          source: "pi",
+          id,
+          filePath: fp,
+          mtimeMs: st.mtimeMs,
+          sizeBytes: st.size,
+        });
       }
     }
 
@@ -1155,13 +1588,19 @@ export class TranscriptReader {
     return items.slice(0, maxCount);
   }
 
-  private findPiMatches(idOrPrefix: string) {
-    const all = this.discoverRecentPiCandidates(500);
-    return all.filter(
-      (item) =>
-        item.id.toLowerCase().startsWith(idOrPrefix.toLowerCase()) ||
-        path.basename(item.filePath).toLowerCase().includes(idOrPrefix.toLowerCase())
-    );
+  private findPiMatches(idOrPrefix: string): SessionCandidate[] {
+    const queryLower = idOrPrefix.toLowerCase();
+    const all = this.discoverRecentPiCandidates(2000);
+    return all
+      .filter(
+        (item) =>
+          item.id.toLowerCase().startsWith(queryLower) ||
+          path.basename(item.filePath).toLowerCase().includes(queryLower)
+      )
+      .map((item) => ({
+        ...item,
+        matchRank: item.id.toLowerCase() === queryLower ? "exact_id" : "prefix_id",
+      }));
   }
 
   private parsePiTranscript(fallbackId: string, transcriptPath: string): ParsedSession {
@@ -1350,14 +1789,11 @@ export class TranscriptReader {
     return [...unique];
   }
 
-  private findT3Matches(idOrPrefix: string) {
-    const out: Array<{
-      source: "t3";
-      id: string;
-      filePath: string;
-      mtimeMs: number;
-      extra: { t3ThreadId: string };
-    }> = [];
+  private findT3Matches(
+    idOrPrefix: string,
+    includeArchived = true
+  ): SessionCandidate[] {
+    const out: SessionCandidate[] = [];
     const queryLower = idOrPrefix.toLowerCase();
     const prefixPattern = `${queryLower}%`;
 
@@ -1373,29 +1809,39 @@ export class TranscriptReader {
         // 1. Match by T3 thread_id (exact or prefix)
         const threadRows = db
           .prepare(
-            `SELECT thread_id, updated_at
+            `SELECT thread_id, updated_at, archived_at
              FROM orchestration_v2_projection_threads
-             WHERE lower(thread_id) = ? OR lower(thread_id) LIKE ?
+             WHERE deleted_at IS NULL
+               AND (? = 1 OR archived_at IS NULL)
+               AND (lower(thread_id) = ? OR lower(thread_id) LIKE ?)
              ORDER BY updated_at DESC
              LIMIT 25`
           )
-          .all(queryLower, prefixPattern) as Array<{
+          .all(includeArchived ? 1 : 0, queryLower, prefixPattern) as Array<{
           thread_id?: unknown;
           updated_at?: unknown;
+          archived_at?: unknown;
         }>;
 
         for (const row of threadRows) {
           if (typeof row.thread_id !== "string" || !row.thread_id) continue;
           if (seen.has(row.thread_id)) continue;
           seen.add(row.thread_id);
-          const parsedMtime =
-            typeof row.updated_at === "string" ? Date.parse(row.updated_at) : NaN;
+          const updatedStr =
+            typeof row.updated_at === "string" ? row.updated_at : "";
+          const parsedMtime = updatedStr ? Date.parse(updatedStr) : NaN;
           out.push({
             source: "t3",
             id: row.thread_id,
             filePath: dbPath,
             mtimeMs: Number.isFinite(parsedMtime) ? parsedMtime : st.mtimeMs,
-            extra: { t3ThreadId: row.thread_id },
+            sizeBytes: st.size,
+            archived: Boolean(row.archived_at),
+            matchRank:
+              row.thread_id.toLowerCase() === queryLower
+                ? "exact_id"
+                : "prefix_id",
+            extra: { t3ThreadId: row.thread_id, t3UpdatedAt: updatedStr || undefined },
           });
         }
 
@@ -1403,11 +1849,16 @@ export class TranscriptReader {
         try {
           const nativeRows = db
             .prepare(
-              `SELECT pt.thread_id, COALESCE(t.updated_at, pt.updated_at) AS updated_at
+              `SELECT pt.thread_id,
+                      COALESCE(t.updated_at, pt.updated_at) AS updated_at,
+                      t.archived_at,
+                      json_extract(pt.payload_json, '$.nativeThreadRef.nativeId') AS native_id
                FROM orchestration_v2_projection_provider_threads pt
                LEFT JOIN orchestration_v2_projection_threads t
                  ON t.thread_id = pt.thread_id
-               WHERE json_valid(pt.payload_json)
+               WHERE (t.deleted_at IS NULL)
+                 AND (? = 1 OR t.archived_at IS NULL)
+                 AND json_valid(pt.payload_json)
                  AND (
                    lower(COALESCE(json_extract(pt.payload_json, '$.nativeThreadRef.nativeId'), '')) = ?
                    OR lower(COALESCE(json_extract(pt.payload_json, '$.nativeThreadRef.nativeId'), '')) LIKE ?
@@ -1415,25 +1866,32 @@ export class TranscriptReader {
                ORDER BY updated_at DESC
                LIMIT 25`
             )
-            .all(queryLower, prefixPattern) as Array<{
+            .all(includeArchived ? 1 : 0, queryLower, prefixPattern) as Array<{
             thread_id?: unknown;
             updated_at?: unknown;
+            archived_at?: unknown;
+            native_id?: unknown;
           }>;
 
           for (const row of nativeRows) {
             if (typeof row.thread_id !== "string" || !row.thread_id) continue;
             if (seen.has(row.thread_id)) continue;
             seen.add(row.thread_id);
-            const parsedMtime =
-              typeof row.updated_at === "string"
-                ? Date.parse(row.updated_at)
-                : NaN;
+            const updatedStr =
+              typeof row.updated_at === "string" ? row.updated_at : "";
+            const parsedMtime = updatedStr ? Date.parse(updatedStr) : NaN;
+            const nativeStr =
+              typeof row.native_id === "string" ? row.native_id.toLowerCase() : "";
             out.push({
               source: "t3",
               id: row.thread_id,
               filePath: dbPath,
               mtimeMs: Number.isFinite(parsedMtime) ? parsedMtime : st.mtimeMs,
-              extra: { t3ThreadId: row.thread_id },
+              sizeBytes: st.size,
+              archived: Boolean(row.archived_at),
+              matchRank:
+                nativeStr === queryLower ? "exact_native_id" : "prefix_native_id",
+              extra: { t3ThreadId: row.thread_id, t3UpdatedAt: updatedStr || undefined },
             });
           }
         } catch {
@@ -1453,14 +1911,11 @@ export class TranscriptReader {
     return out;
   }
 
-  private discoverRecentT3Candidates(maxCount: number) {
-    const items: Array<{
-      source: "t3";
-      id: string;
-      filePath: string;
-      mtimeMs: number;
-      extra: { t3ThreadId: string };
-    }> = [];
+  private discoverRecentT3Candidates(
+    maxCount: number,
+    includeArchived = false
+  ): SessionCandidate[] {
+    const items: SessionCandidate[] = [];
 
     for (const dbPath of this.getT3StateDbPaths()) {
       const st = statFileSafe(dbPath);
@@ -1471,9 +1926,10 @@ export class TranscriptReader {
         db = new DatabaseSync(dbPath, { readOnly: true });
         const rows = db
           .prepare(
-            `SELECT t.thread_id, t.updated_at
+            `SELECT t.thread_id, t.updated_at, t.archived_at
              FROM orchestration_v2_projection_threads t
              WHERE t.deleted_at IS NULL
+               AND (? = 1 OR t.archived_at IS NULL)
                AND (
                  NOT json_valid(t.payload_json)
                  OR COALESCE(json_extract(t.payload_json, '$.lineage.relationshipToParent'), '') != 'subagent'
@@ -1487,21 +1943,25 @@ export class TranscriptReader {
              ORDER BY t.updated_at DESC
              LIMIT ?`
           )
-          .all(maxCount) as Array<{
+          .all(includeArchived ? 1 : 0, maxCount) as Array<{
           thread_id?: unknown;
           updated_at?: unknown;
+          archived_at?: unknown;
         }>;
 
         for (const row of rows) {
           if (typeof row.thread_id !== "string" || !row.thread_id) continue;
-          const parsedMtime =
-            typeof row.updated_at === "string" ? Date.parse(row.updated_at) : NaN;
+          const updatedStr =
+            typeof row.updated_at === "string" ? row.updated_at : "";
+          const parsedMtime = updatedStr ? Date.parse(updatedStr) : NaN;
           items.push({
             source: "t3",
             id: row.thread_id,
             filePath: dbPath,
             mtimeMs: Number.isFinite(parsedMtime) ? parsedMtime : st.mtimeMs,
-            extra: { t3ThreadId: row.thread_id },
+            sizeBytes: st.size,
+            archived: Boolean(row.archived_at),
+            extra: { t3ThreadId: row.thread_id, t3UpdatedAt: updatedStr || undefined },
           });
         }
       } catch {
@@ -1527,7 +1987,7 @@ export class TranscriptReader {
       const threadRow = db
         .prepare(
           `SELECT t.thread_id, t.title, t.default_provider, t.created_at, t.updated_at,
-                  t.payload_json, p.workspace_root
+                  t.archived_at, t.payload_json, p.workspace_root
            FROM orchestration_v2_projection_threads t
            LEFT JOIN projection_projects p
              ON p.project_id = t.project_id
@@ -1541,6 +2001,7 @@ export class TranscriptReader {
             default_provider?: unknown;
             created_at?: unknown;
             updated_at?: unknown;
+            archived_at?: unknown;
             payload_json?: unknown;
             workspace_root?: unknown;
           }
@@ -1819,6 +2280,7 @@ export class TranscriptReader {
         turns,
         nativeSessionId,
         provider,
+        ...(threadRow.archived_at ? { archived: true } : {}),
       };
     } finally {
       try {
@@ -2238,7 +2700,77 @@ function readDirSafe(dir: string): string[] {
   }
 }
 
-function normalizePathSafe(p: string): string {
+export function summaryFromParsedSession(
+  parsed: ParsedSession
+): SessionSummaryItem {
+  return {
+    conversationId: parsed.conversationId,
+    source: parsed.source,
+    title: parsed.title,
+    cwd: parsed.cwd,
+    model: parsed.model,
+    createdAt: parsed.createdAt,
+    updatedAt: parsed.updatedAt,
+    turnCount: parsed.turns.length,
+    lastQueryPreview: truncateOneLine(parsed.turns.at(-1)?.userText ?? "", 100),
+    transcriptPath: parsed.transcriptPath,
+    nativeSessionId: parsed.nativeSessionId,
+    provider: parsed.provider,
+    ...(parsed.archived ? { archived: true } : {}),
+  };
+}
+
+export function compareSessionSummaries(
+  a: Pick<SessionSummaryItem, "updatedAt" | "source" | "conversationId">,
+  b: Pick<SessionSummaryItem, "updatedAt" | "source" | "conversationId">
+): number {
+  const aMs = Date.parse(a.updatedAt);
+  const bMs = Date.parse(b.updatedAt);
+  if (Number.isFinite(aMs) && Number.isFinite(bMs) && aMs !== bMs) {
+    return bMs - aMs;
+  }
+  const tsCmp = b.updatedAt.localeCompare(a.updatedAt);
+  if (tsCmp !== 0) return tsCmp;
+  const srcCmp = a.source.localeCompare(b.source);
+  if (srcCmp !== 0) return srcCmp;
+  return a.conversationId.localeCompare(b.conversationId);
+}
+
+function inferMatchRank(candidateId: string, query: string): SessionMatchRank {
+  return candidateId.toLowerCase() === query.toLowerCase()
+    ? "exact_id"
+    : "prefix_id";
+}
+
+function extractCodexIdFromFilename(entryName: string): string {
+  const uuidMatch =
+    /-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:_[0-9a-f-]+)?\.jsonl$/i.exec(
+      entryName
+    );
+  return uuidMatch?.[1] ?? entryName.slice(0, -".jsonl".length);
+}
+
+function extractAgyPathMeta(filePath: string): {
+  conversationId: string;
+  agyRoot?: string;
+} {
+  const normalized = filePath.replace(/\\/g, "/");
+  const match =
+    /^(.*)\/brain\/([^/]+)\/\.system_generated\/logs\/transcript(?:_full)?\.jsonl$/i.exec(
+      normalized
+    );
+  if (match?.[1] && match[2]) {
+    return {
+      agyRoot: path.resolve(match[1]),
+      conversationId: match[2],
+    };
+  }
+  return {
+    conversationId: path.basename(filePath, ".jsonl"),
+  };
+}
+
+export function normalizePathSafe(p: string): string {
   try {
     return fs.realpathSync(path.resolve(p));
   } catch {
@@ -2246,7 +2778,10 @@ function normalizePathSafe(p: string): string {
   }
 }
 
-function matchesRepo(cwd: string | undefined, normalizedRepo: string): boolean {
+export function matchesRepoPath(
+  cwd: string | undefined,
+  normalizedRepo: string
+): boolean {
   if (!cwd) return false;
   const normCwd = normalizePathSafe(cwd);
   return (
