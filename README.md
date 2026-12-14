@@ -197,6 +197,35 @@ Ask your agent directly in natural language (e.g., *"Search my previous Codex an
 3. `inspect` — session metadata, modified files, and numbered turn index (`#1..#N` / `-N..-1`)
 4. `read_turns` — budgeted full turn content with lossless `overflow_file` spill when large
 
+#### Practical Scenarios (Cross-Harness Sessions)
+
+- **Case 1 — Look up past conclusions without forking (`session_query`)**
+  - *When*: You are coding in Codex and want to recall a design decision or modified file from a previous Antigravity or Claude Code session without importing the whole history.
+  - *Prompt*:
+    ```text
+    Search my past agy and claude sessions for "rate limiter", and summarize the final design and files modified.
+    ```
+  - *What happens*: The agent runs `session_query(action="search")` across all local sources, inspects the matching session, reads only the relevant turns via `read_turns`, and reports the conclusions while keeping your current context clean.
+
+- **Case 2 — Hand off a conversation from one harness to another (`/xfork`)**
+  - *When*: You finished architecture planning in Antigravity (or debugging in T3 Code / Claude Code) and want to continue implementation in Codex.
+  - *Run in the new Codex session*:
+    ```text
+    /xfork                                                                # Pick from recent sessions across all 6 harnesses
+    /xfork search auth cache                                              # Or locate the session by keyword first
+    /xfork 222d152f-5e32-4938-9443-5eb6b5d74b7b Implement option B and add unit tests
+    ```
+  - *What happens*: `cross-acp` auto-detects the source harness, builds a token-budgeted Context Handoff (writing a lossless `handoff_file` if it exceeds inline MCP limits), and Codex immediately picks up the follow-up task without redoing completed work.
+
+- **Case 3 — Rewind to an earlier turn and try another model (`/xfork <id> <query_index>`)**
+  - *When*: A session went off track in the last 2 turns and you want to branch from an earlier turn in Claude Code.
+  - *Run in a new Claude Code session*:
+    ```text
+    /xfork 019dd6ba ?                                                     # View numbered turns (#1..#N and -N..-1)
+    /xfork 019dd6ba -3 Discard the last 2 turns and switch to an event-queue design
+    ```
+  - *What happens*: Turns after `-3` are completely excluded. If the new agent needs details from a condensed earlier turn, it fetches that turn on demand via `session_query(action="read_turns")`.
+
 #### From the Terminal (`cross-acp session`)
 
 ```bash
@@ -221,6 +250,32 @@ Once initialized, simply instruct your Master Agent in natural language — the 
 4. **Approve / Inspect / Cleanup**: Reply to `waiting_input` via `swarm_reply`, inspect results progressively with `swarm_inspect` (`summary` / `logs` / `diff`), and clean up with `swarm_stop` (`cleanup_worktree` / `delete_branch`).
 
 > **Protocol-level async (Layer 3)**: `swarm_wait` also supports **MCP Tasks (SEP-1686)** (`taskSupport: "optional"`) for compatible clients, and `cross-acp mcp-stdio` maintains a concurrent request pipeline + background `GET /mcp` SSE stream. Set `CROSS_ACP_CLAUDE_CHANNEL=1` on the daemon if you want opt-in `notifications/claude/channel` push events for Claude Code Channels.
+
+#### Practical Scenarios (Async Subagents)
+
+- **Case 4 — Background code review / second opinion (Advisor pattern)**
+  - *When*: You just finished an implementation in Antigravity and want Codex to audit it in the background while you keep working on docs or tests.
+  - *Prompt*:
+    ```text
+    Spawn a read-only codex worker via cross-acp to review my auth changes for concurrency bugs and edge cases. Let it run in the background while we update the README.
+    ```
+  - *What happens*: `swarm_spawn(permission="read-only", workspace="inherit")` returns immediately; you keep working; once Codex finishes, the Fail-Open hook injects `<cross_acp_notification>` so your Master Agent synthesizes the review and stops the worker.
+
+- **Case 5 — Parallel module implementation in isolated Git worktrees**
+  - *When*: A feature splits cleanly into independent modules and you want multiple CLIs coding concurrently without file conflicts.
+  - *Prompt*:
+    ```text
+    Split this refactor into two disjoint modules: assign the storage layer to codex and the UI layer to claude via cross-acp in separate git worktrees, run their unit tests, handle routine workspace approvals automatically, and summarize both diffs for review.
+    ```
+  - *What happens*: Each worker runs in its own Git worktree and branch; routine workspace commands pass the Policy Gate automatically while high-risk requests escalate to the Master Agent via `swarm_reply`; after review, accepted branches are merged and cleaned up via `swarm_stop(cleanup_worktree=true)`.
+
+- **Case 6 — Fork one conversation into competing implementations (`fork_from`)**
+  - *When*: You have already aligned on requirements by Turn #4 and want two models to implement competing designs in parallel from that exact point.
+  - *Prompt*:
+    ```text
+    Using cross-acp fork_from on session 222d152f at query_index 4, spawn codex and claude in separate worktrees to implement their own optimization approaches, run benchmarks, and compare their diffs and results.
+    ```
+  - *What happens*: Both workers inherit the exact budgeted context through Turn #4 without re-explaining background, execute independently in isolated branches, and report back for side-by-side comparison.
 
 ---
 

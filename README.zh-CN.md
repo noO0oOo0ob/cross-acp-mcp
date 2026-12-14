@@ -197,6 +197,35 @@ cross-acp uninit codex             # 仅清理单个宿主
 3. `inspect` — 查看会话元数据、汇总修改文件及编号轮次索引（`#1..#N` / `-N..-1`）
 4. `read_turns` — 按需读取指定单轮或区间完整内容，带字节预算保护并在超限时溢写无损 `overflow_file`
 
+#### 典型使用场景（跨工具会话）
+
+- **Case 1：只查不分叉 —— 跨工具查历史结论（`session_query`）**
+  - *适用*：正在 Codex 写代码，想确认之前在 Antigravity 或 Claude Code 里定好的设计方案或改过的文件，但不想把整个旧对话导入当前上下文。
+  - *直接对当前 Agent 说*：
+    ```text
+    帮我搜一下我之前在 agy 和 claude 里关于「限流器」的会话，把最终确定的方案和改过的文件总结给我。
+    ```
+  - *实际流程*：Agent 自动调用 `session_query(action="search")` 跨源搜索并提取可见对话片段，按需用 `inspect` / `read_turns` 读取关键轮次，汇总结论同时保持当前上下文干净。
+
+- **Case 2：跨工具接续对话 —— AGY / T3 / Claude 无缝切到 Codex（`/xfork`）**
+  - *适用*：在 Antigravity 聊透了架构方案（或在 T3 Code / Claude Code 查完问题），想换 Codex 接着写代码。
+  - *在 Codex 新会话中输入*：
+    ```text
+    /xfork                                                                # 浏览并选择全部 6 大工具中的近期会话
+    /xfork search 鉴权缓存                                                 # 或先按关键词定位目标会话
+    /xfork 222d152f-5e32-4938-9443-5eb6b5d74b7b 按方案 B 实现核心代码并补单测
+    ```
+  - *实际流程*：自动识别源工具并生成带 Token 预算的 Context Handoff（超大时自动写入无损 `handoff_file` 由新宿主读取），Codex 不重做已完成步骤，直接承接后续任务。
+
+- **Case 3：回滚到中间轮次并换模型走另一条路（`/xfork <id> <query_index>`）**
+  - *适用*：会话做到最后 2 轮方向走偏，想回到更早的轮次并在 Claude Code 中尝试新方案。
+  - *在 Claude Code 新会话中输入*：
+    ```text
+    /xfork 019dd6ba ?                                                     # 查看轮次编号（正序 #1..#N 与倒序 -N..-1）
+    /xfork 019dd6ba -3 放弃最后 2 轮改动，改为基于事件队列的异步设计
+    ```
+  - *实际流程*：`-3` 之后的轮次被彻底排除；若需要回看被压缩的早期中间轮次细节，新模型可按需调用 `session_query(action="read_turns")` 精准补读。
+
 #### 在终端中使用（`cross-acp session`）
 
 ```bash
@@ -221,6 +250,32 @@ cross-acp session handoff <session_id> [-2] [--print]
 4. **审批、验收与清理（Reply / Inspect / Stop）**：遇到 `waiting_input` 时调用 `swarm_reply` 审批/追问，通过 `swarm_inspect`（`summary` / `logs` / `diff`）渐进验收，最后用 `swarm_stop` 清理进程、Worktree 与分支。
 
 > **协议级异步增强（第 3 层）**：`swarm_wait` 已原生支持 **MCP Tasks（SEP-1686）**（`taskSupport: "optional"`），`cross-acp mcp-stdio` 已支持并发请求调度与后台 `GET /mcp` SSE 通知流。如需配合 Claude Code Channels 实时推送，可在 Daemon 环境启用 `CROSS_ACP_CLAUDE_CHANNEL=1`（默认关闭）。
+
+#### 典型使用场景（异步 Subagent 编排）
+
+- **Case 4：后台异构代码审查 / 第二意见（Advisor 模式）**
+  - *适用*：在 Antigravity 刚改完核心代码，想让 Codex 在后台只读帮审一遍，同时你继续在当前会话补文档或写测试。
+  - *直接对主控 Agent 说*：
+    ```text
+    用 cross-acp 拉一个只读的 codex worker，基于当前仓库审查刚改的鉴权逻辑有没有并发或边界漏洞；先在后台跑着，我们现在顺便把 README 补一下。
+    ```
+  - *实际流程*：`swarm_spawn(permission="read-only", workspace="inherit")` 立即返回不阻塞；Codex 审完后，Fail-Open Hook 自动将 `<cross_acp_notification>` 注入上下文，主控 Agent 汇总问题并清理 Worker。
+
+- **Case 5：多模块并发开发（Parallel Implementation + Git Worktree 隔离）**
+  - *适用*：任务可拆为互不冲突的模块，让多个 CLI 在独立分支并行实现、互不污染工作区。
+  - *直接对主控 Agent 说*：
+    ```text
+    把这次重构拆成两个互不冲突的模块：存储层派给 codex，交互层派给 claude，通过 cross-acp 分别在独立 git worktree 里并行实现并跑各自单测；常规读写权限你代审放行，高危操作再问我。全部完成后把两个分支的 diff 总结给我验收。
+    ```
+  - *实际流程*：Daemon 自动为每个 Worker 建独立 Worktree 与分支；工作区内常规操作由 Policy Gate 自动放行，高危操作暂停并上报主控 Agent 通过 `swarm_reply` 审批；验收后合并分支并通过 `swarm_stop(cleanup_worktree=true)` 清理。
+
+- **Case 6：基于同一会话派生双模型对比实现（`fork_from`）**
+  - *适用*：已在前 4 轮对齐了复杂方案背景，想让两个模型基于同一上下文各自实现并横向对比效果。
+  - *直接对主控 Agent 说*：
+    ```text
+    把会话 222d152f 的第 4 轮上下文通过 cross-acp 的 fork_from 同时分叉给 codex 和 claude，各自在独立 worktree 里实现优化方案并跑 benchmark，完成后把两边的 diff 和结果对比给我看。
+    ```
+  - *实际流程*：两个异构 Worker 无需重新复述背景，直接继承截断到第 4 轮的干净上下文在独立分支并行交付，便于你对比 Diff 择优合并。
 
 ---
 
